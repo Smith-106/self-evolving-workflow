@@ -108,16 +108,23 @@ function needsWasmCodeGraph(group: string | undefined, action: string | undefine
       return true;
     }
   };
+  const skipsAutoBuild = () => {
+    try {
+      return CodeGraph.hasActiveLock(root) || CodeGraph.shouldDeferInitialAutoBuild(root);
+    } catch {
+      return false;
+    }
+  };
   if (group === 'search') {
     const scope = typeof values.scope === 'string' ? values.scope : (values.global ? 'global' : 'local');
     if (scope === 'global') return false;
     const from = typeof values.from === 'string' ? values.from.split(',').map(item => item.trim()) : ['all'];
     if (!from.some(item => item === 'code' || item === 'all')) return false;
-    // 已有活跃锁占用时 search 会快速降级只读或跳过代码，避免无谓的 --liftoff-only 子进程重启。
-    return !ready() && !CodeGraph.hasActiveLock(root);
+    // 已有活跃锁占用或达到自动构建阈值时跳过 --liftoff-only 子进程重启。
+    return !ready() && !skipsAutoBuild();
   }
   if (group === 'session' && (action === 'open' || action === 'create')) {
-    return existsSync(join(root, '.git')) && !ready();
+    return existsSync(join(root, '.git')) && !ready() && !skipsAutoBuild();
   }
   return false;
 }

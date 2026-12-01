@@ -84,7 +84,7 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb propose <change.json>                  Stage a governed knowledge change (--evidence)
   kb changes [change-id]                    Inspect staged changes and application receipts
   kb apply <change-id>                      Apply an approved change
-  kb config                                Configure extraction and host hooks (--scope project|global)
+  kb config                                Configure external API settings and host hooks (--scope project|global)
   kb sync                                  Extract saved host conversations (--host codex|claude|agy|all)
   kb extract <messages.json>               Extract episodic records (--session, --mode chat|code)
   kb reminders [ack [id]]                   List or acknowledge knowledge/evolution reminders
@@ -147,8 +147,11 @@ Options:
 Writes default to project; --scope global selects user knowledge. Formal writes use governed proposals.
 Context defaults to episodic + formal knowledge + code. --from kb excludes code.
 Task/category/session filters apply to knowledge; --path also filters code file paths.
-Set an OpenAI-compatible extraction endpoint with kb config or AGENT_MEMORY_LLM_BASE_URL,
-AGENT_MEMORY_LLM_MODEL and, when required, AGENT_MEMORY_LLM_API_KEY.
+Configure an external OpenAI-compatible API via interactive kb config (TUI),
+.evolve/config.json (~/.evolve/config.json for global), or AGENT_MEMORY_LLM_BASE_URL,
+AGENT_MEMORY_LLM_MODEL, AGENT_MEMORY_LLM_API_KEY, AGENT_MEMORY_LLM_REASONING_EFFORT,
+AGENT_MEMORY_LLM_TEMPERATURE, AGENT_MEMORY_LLM_MAX_TOKENS, AGENT_MEMORY_LLM_TOP_P and
+AGENT_MEMORY_LLM_TIMEOUT_MS (Evolve does not bundle a local model).
 Message files contain an array of {id, role, timestamp, content}. Commands return compact JSON by default (pass --verbose for full fields or --format compact for plain text).
 `;
 }
@@ -181,6 +184,11 @@ export const knowledgeOptions = {
   host: { type: 'string' },
   'base-url': { type: 'string' },
   model: { type: 'string' },
+  'reasoning-effort': { type: 'string' },
+  temperature: { type: 'string' },
+  'max-tokens': { type: 'string' },
+  'top-p': { type: 'string' },
+  'clear-model': { type: 'boolean' },
   yes: { type: 'boolean' },
   skill: { type: 'string' }, // 收尾路由和执行回执的 Skill 标识。
   task: { type: 'string' },
@@ -274,20 +282,31 @@ function extractMessageText(value: unknown): string | undefined {
 
 function createModelClient(root: string): LlmClient {
   const settings = memoryModelSettings(root);
-  const url = new URL(requireText(settings.baseUrl, 'LLM base URL (memory config or AGENT_MEMORY_LLM_BASE_URL)'));
+  const url = new URL(requireText(settings.baseUrl, 'LLM base URL (kb config, config.json, or AGENT_MEMORY_LLM_BASE_URL)'));
   if (!['http:', 'https:'].includes(url.protocol)) throw new InputError('LLM endpoint must use HTTP or HTTPS');
   if (!url.pathname.endsWith('/chat/completions')) {
     url.pathname = url.pathname.replace(/\/$/, '') + '/chat/completions';
   }
-  const model = requireText(settings.model, 'LLM model (memory config or AGENT_MEMORY_LLM_MODEL)');
-  const key = process.env.AGENT_MEMORY_LLM_API_KEY;
+  const model = requireText(settings.model, 'LLM model (kb config, config.json, or AGENT_MEMORY_LLM_MODEL)');
+  const key = settings.apiKey;
   const timeoutMs = settings.timeoutMs ?? 240_000;
+  const payloadBase: Record<string, unknown> = {
+    ...(settings.extraBody ?? {}),
+    model,
+    ...(settings.reasoningEffort !== undefined ? { reasoning_effort: settings.reasoningEffort } : {}),
+    ...(settings.temperature !== undefined ? { temperature: settings.temperature } : {}),
+    ...(settings.maxTokens !== undefined ? { max_tokens: settings.maxTokens } : {}),
+    ...(settings.topP !== undefined ? { top_p: settings.topP } : {}),
+  };
   return {
     async chat({ system, prompt }) {
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(key && { Authorization: `Bearer ${key}` }) },
-        body: JSON.stringify({ model, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }),
+        body: JSON.stringify({
+          ...payloadBase,
+          messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
+        }),
         signal: AbortSignal.timeout(timeoutMs),
       });
       const rawBody = await response.text();
@@ -430,6 +449,14 @@ function numberOption(value: string | undefined, label: string): number | undefi
   if (value === undefined) return undefined;
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new InputError(label + ' must be a non-negative integer');
   return Number(value);
+}
+
+function floatOption(value: string | undefined, label: string): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  const parsed = trimmed ? Number(trimmed) : Number.NaN;
+  if (!Number.isFinite(parsed)) throw new InputError(label + ' must be a finite number');
+  return parsed;
 }
 
 function buildQueryItemsForContext(
@@ -828,7 +855,12 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
       return print(await configureMemory(root, {
         scope: writeScope === 'global' ? 'user' : 'project', host: values.host,
         baseUrl: values['base-url'], model: values.model,
-        timeoutMs: numberOption(values['timeout-ms'], 'timeout-ms'), yes: values.yes,
+        reasoningEffort: values['reasoning-effort'],
+        temperature: floatOption(values.temperature, 'temperature'),
+        maxTokens: numberOption(values['max-tokens'], 'max-tokens'),
+        topP: floatOption(values['top-p'], 'top-p'),
+        timeoutMs: numberOption(values['timeout-ms'], 'timeout-ms'),
+        clearModel: values['clear-model'], yes: values.yes,
       }));
     }
     if (command === 'kb' && action === 'closeouts') {
@@ -864,7 +896,18 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
       const feedback = traces.flatMap(trace => trace.feedback ?? []);
       const latest = memory.list({ limit: 1 }).results[0];
       return print({
-        model: { configured, ...(probe ? { probe } : {}) },
+        model: {
+          configured,
+          api_key_configured: Boolean(settings.apiKey),
+          ...(settings.baseUrl ? { base_url: settings.baseUrl } : {}),
+          ...(settings.model ? { model: settings.model } : {}),
+          ...(settings.reasoningEffort ? { reasoning_effort: settings.reasoningEffort } : {}),
+          ...(settings.temperature !== undefined ? { temperature: settings.temperature } : {}),
+          ...(settings.maxTokens !== undefined ? { max_tokens: settings.maxTokens } : {}),
+          ...(settings.topP !== undefined ? { top_p: settings.topP } : {}),
+          ...(settings.timeoutMs !== undefined ? { timeout_ms: settings.timeoutMs } : {}),
+          ...(probe ? { probe } : {}),
+        },
         hosts: inspectMemoryHooks(root).map(host => ({
           ...host, last_job: hookJobs.filter(job => job.host === host.host)
             .sort((a, b) => b.updated_at.localeCompare(a.updated_at)).map(job => ({

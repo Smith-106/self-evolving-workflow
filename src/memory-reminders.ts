@@ -277,7 +277,7 @@ export function buildSessionStartNotice(root: string, host: MemoryHost, currentS
     lines.push(`- Knowledge closeout candidates (${closeoutReminders.length}): ${candidates}. Defer \`kb harvest\` until explicit closeout or confirmed final wrap-up (never during task execution); record active lessons via \`evolve kb add --kind episodic\` or dismiss with \`evolve kb reminders ack\`.`);
   }
   if (!hasModel && (reminders.length > 0 || existsSync(evolvePath(root)) || existsSync(join(root, 'wiki')))) {
-    lines.push(`- Memory extraction LLM is unconfigured (\`baseUrl\` / \`model\`). Configure once via \`evolve kb config --yes --scope global --host ${host} --base-url <url> --model <model>\` or \`AGENT_MEMORY_LLM_*\`.`);
+    lines.push(`- Memory extraction LLM is unconfigured (\`baseUrl\` / \`model\`). Run \`evolve kb config --scope global --host ${host}\` (interactive TUI), edit \`~/.evolve/config.json\`, or set \`AGENT_MEMORY_LLM_*\`.`);
   }
   if (!lines.length) return undefined;
   return ['[Evolve Knowledge & Self-Evolution Reminder]', ...lines].join('\n');

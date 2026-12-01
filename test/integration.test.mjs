@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { CodeIndexDeferredError } from '../dist/code.js';
 import { DatabaseSync } from '../dist/common.js';
+import { KnowledgeStore } from '../dist/kb.js';
+import { unifiedSearch } from '../dist/search.js';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1999,4 +2003,64 @@ test('CodeGraph recovers interrupted builds, degrades read locks cleanly, and sy
   await writeFile(join(gitRoot, 'svc.ts'), 'export function recoveredGamma() { return 4; }\n');
   await writeFile(join(gitRoot, '.codegraph', 'evolve-build.json'), JSON.stringify({ state: 'building', pid: 999999 }));
   assert.equal((await deferredByFiles.search('recoveredGamma'))[0].node.name, 'recoveredGamma');
+
+  // 6. CodeGraph.refresh() 与 session create 应复用干净树快路径、遵守 autoRefresh 阈值，并在持锁期间快速退避。
+  await git('add', '.');
+  await git('commit', '-qm', 'Clean snapshot');
+  await gitCode.sync();
+  const syncStateBefore = JSON.parse(await readFile(join(gitRoot, '.codegraph', 'evolve-sync.json'), 'utf8'));
+  await gitCode.refresh();
+  assert.equal((await evolveJson(gitRoot, 'session', 'create', 'Clean repo session', '--actor', 'tester', '--id', 'clean-skip-check')).status, 'open');
+  const syncStateAfter = JSON.parse(await readFile(join(gitRoot, '.codegraph', 'evolve-sync.json'), 'utf8'));
+  assert.equal(syncStateAfter.updatedAt, syncStateBefore.updatedAt);
+
+  await writeFile(join(gitRoot, 'svc.ts'), 'export function deferredRefreshDelta() { return 5; }\n');
+  await deferredByFiles.refresh();
+  await deferredByDirty.refresh();
+  await deferredByBytes.refresh();
+  assert.deepEqual(await deferredByFiles.search('deferredRefreshDelta'), []);
+
+  const refreshLockHolder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => { try { refreshLockHolder.kill(); } catch {} });
+  const gitSdkLockPath = join(gitRoot, '.codegraph', 'codegraph.lock');
+  await writeFile(gitSdkLockPath, String(refreshLockHolder.pid));
+  assert.equal(CodeGraph.hasActiveLock(gitRoot), true);
+  try {
+    await gitCode.refresh();
+    assert.equal((await evolveJson(gitRoot, 'session', 'create', 'Locked repo session', '--actor', 'tester', '--id', 'locked-refresh-check')).status, 'open');
+    assert.deepEqual(await gitCode.search('deferredRefreshDelta'), []);
+  } finally {
+    await rm(gitSdkLockPath, { force: true });
+    refreshLockHolder.kill();
+  }
+});
+
+test('CodeGraph.refresh() and unifiedSearch defer uninitialized oversized Git repos cleanly', async t => {
+  const root = await temp(t);
+  await run('git', ['init', '-q'], { cwd: root });
+  await run('git', ['config', 'user.name', 'CodeGraph Test'], { cwd: root });
+  await run('git', ['config', 'user.email', 'codegraph-test@example.invalid'], { cwd: root });
+  await writeFile(join(root, 'a.ts'), 'export function largeAlpha() { return 1; }\n');
+  await writeFile(join(root, 'b.ts'), 'export function largeBeta() { return 2; }\n');
+  await mkdir(join(root, 'wiki'), { recursive: true });
+  await writeFile(join(root, 'wiki', 'guide.md'), '# Large Repo Guide\n\nCheck largeAlpha design notes.\n');
+  await evolveJson(root, 'kb', 'build');
+
+  assert.equal(CodeGraph.shouldDeferInitialAutoBuild(root), false);
+  await new CodeGraph(root, { autoRefreshMaxFiles: 2 }).refresh();
+  assert.equal(existsSync(join(root, '.codegraph')), false);
+  await new CodeGraph(root, { autoRefreshMaxDirtyPaths: 2 }).refresh();
+  assert.equal(existsSync(join(root, '.codegraph')), false);
+
+  const deferredCode = new CodeGraph(root, { autoRefresh: true, autoRefreshMaxFiles: 2 });
+  await assert.rejects(deferredCode.search('largeAlpha'), error => error instanceof CodeIndexDeferredError);
+
+  const wiki = new Wiki(root);
+  const memory = new MemoryStore(':memory:');
+  t.after(() => memory.close());
+  const kb = new KnowledgeStore([{ scope: 'project', wiki, memory }]);
+  const mixed = await unifiedSearch({ kb, code: deferredCode }, 'largeAlpha', { from: 'all', mode: 'context' });
+  assert.equal(mixed.references.length, 1);
+  assert.deepEqual(mixed.code, []);
+  assert.equal(existsSync(join(root, '.codegraph')), false);
 });

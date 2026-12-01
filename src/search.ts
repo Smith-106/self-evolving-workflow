@@ -4,7 +4,17 @@ import {
   type AgentMemoryContextScope,
   type AgentMemoryEnvelope,
 } from './context-envelope.js';
-import { codeMatchesPaths, isCodeLockError, type CodeGraph } from './code.js';
+import { CodeIndexDeferredError, codeMatchesPaths, isCodeLockError, type CodeGraph } from './code.js';
+
+function isSkippableCodeError(error: unknown): boolean {
+  return isCodeLockError(error) || error instanceof CodeIndexDeferredError;
+}
+
+function warnSkippedCodeSearch(error: unknown): void {
+  const message = (error instanceof Error ? error.message : String(error)).replace(/\.+$/, '');
+  const formatted = message.startsWith('[evolve:code]') ? message : `[evolve:code] ${message}`;
+  console.warn(`${formatted}; skipping code results for this query.`);
+}
 import { InputError, NotFoundError, pageOffset, pagination, requireText, searchLimit } from './common.js';
 import type { KnowledgeFilters, KnowledgeKind, KnowledgeRecord, KnowledgeStore } from './kb.js';
 import type { MemorySearchOptions, MemoryStore } from './memory.js';
@@ -82,9 +92,8 @@ export async function search(sources: SearchSources, query: string, options: Sea
     try {
       return await sources.code.search(text, limit);
     } catch (error) {
-      if (scope === 'all' && (sources.wiki || sources.memory) && isCodeLockError(error)) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`[evolve:code] ${message}; skipping code results for this query.`);
+      if (scope === 'all' && (sources.wiki || sources.memory) && isSkippableCodeError(error)) {
+        warnSkippedCodeSearch(error);
         return [];
       }
       throw error;
@@ -490,10 +499,9 @@ export async function unifiedSearch(
     try {
       rawHits = await sources.code.search(text, 100, { paths: options.paths });
     } catch (error) {
-      // 混合检索包含知识库时，冷建库或并发锁冲突只降级代码片段，不阻塞规则与记忆检索。
-      if (from.includes('kb') && isCodeLockError(error)) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`[evolve:code] ${message}; skipping code results for this query.`);
+      // 混合检索包含知识库时，冷建库、超大延期或并发锁冲突只降级代码片段，不阻塞规则与记忆检索。
+      if (from.includes('kb') && isSkippableCodeError(error)) {
+        warnSkippedCodeSearch(error);
         return [];
       }
       throw error;

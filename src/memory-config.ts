@@ -217,37 +217,117 @@ function settingsFile(root: string, scope: MemoryConfigScope = 'project') {
   return readJson(resolveEvolveStorage(root, ['config.json'], join(resolve(root), LEGACY_AGENT_MEMORY_DIR, 'config.json')));
 }
 
-function setting(file: JsonFile, field: string) {
+const numberRules = {
+  timeoutMs: { label: 'timeoutMs', integer: true, exclusiveMin: 0 },
+  temperature: { label: 'temperature', min: 0, max: 2 },
+  maxTokens: { label: 'maxTokens', integer: true, exclusiveMin: 0 },
+  topP: { label: 'topP', min: 0, max: 1 },
+} as const;
+
+type NumericSettingKey = keyof typeof numberRules;
+
+function checkNumberRule(value: number, key: NumericSettingKey, label: string): number {
+  const rule = numberRules[key];
+  if (!Number.isFinite(value)) throw new InputError(`${label} must be a finite number`);
+  if ('exclusiveMin' in rule && value <= rule.exclusiveMin) {
+    throw new InputError(`${label} must be greater than ${rule.exclusiveMin}`);
+  }
+  if ('min' in rule && value < rule.min) throw new InputError(`${label} must be >= ${rule.min}`);
+  if ('max' in rule && value > rule.max) throw new InputError(`${label} must be <= ${rule.max}`);
+  return 'integer' in rule && rule.integer ? Math.floor(value) : value;
+}
+
+function setting(file: JsonFile, field: string): string | undefined {
   const value = file.content[field];
-  if (value !== undefined && typeof value !== 'string') throw new InputError(`Invalid ${field} in ${file.path}`);
-  return value;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new InputError(`Invalid ${field} in ${file.path}`);
+  return value.trim() || undefined;
 }
 
-function timeoutSetting(file: JsonFile): number | undefined {
-  const value = file.content.timeoutMs;
-  if (value === undefined) return undefined;
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    throw new InputError(`Invalid timeoutMs in ${file.path}`);
+function numericSetting(file: JsonFile, key: NumericSettingKey): number | undefined {
+  const value = file.content[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number') throw new InputError(`Invalid ${key} in ${file.path}`);
+  return checkNumberRule(value, key, `${key} in ${file.path}`);
+}
+
+function extraBodySetting(file: JsonFile): Record<string, unknown> | undefined {
+  const value = file.content.extraBody;
+  if (value === undefined || value === null) return undefined;
+  const parsed = object(value);
+  if (!parsed) throw new InputError(`Invalid extraBody in ${file.path}`);
+  return { ...parsed };
+}
+
+function envNumber(name: string, key: NumericSettingKey): number | undefined {
+  const trimmed = process.env[name]?.trim();
+  if (!trimmed) return undefined;
+  return checkNumberRule(Number(trimmed), key, name);
+}
+
+function validateBaseUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || !URL.canParse(trimmed) || !['http:', 'https:'].includes(new URL(trimmed).protocol)) {
+    throw new InputError('Base URL must start with http:// or https://');
   }
-  return Math.floor(value);
+  return trimmed;
 }
 
+function sameBaseUrl(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false;
+  return left.trim().replace(/\/+$/, '') === right.trim().replace(/\/+$/, '');
+}
+
+function readFileSettings(file: JsonFile) {
+  return {
+    baseUrl: setting(file, 'baseUrl'),
+    model: setting(file, 'model'),
+    apiKey: setting(file, 'apiKey'),
+    reasoningEffort: setting(file, 'reasoningEffort'),
+    temperature: numericSetting(file, 'temperature'),
+    maxTokens: numericSetting(file, 'maxTokens'),
+    topP: numericSetting(file, 'topP'),
+    timeoutMs: numericSetting(file, 'timeoutMs'),
+    extraBody: extraBodySetting(file),
+  };
+}
+
+/** 读取解析当前生效的用户 API 模型配置（环境变量 > 项目 config.json > 全局 ~/.evolve/config.json）。 */
 export function memoryModelSettings(root: string) {
-  const { AGENT_MEMORY_LLM_BASE_URL: baseUrl, AGENT_MEMORY_LLM_MODEL: model, AGENT_MEMORY_LLM_TIMEOUT_MS: rawTimeout } = process.env;
-  const trimmedTimeout = rawTimeout?.trim();
-  const parsedTimeout = trimmedTimeout ? Number(trimmedTimeout) : undefined;
-  if (parsedTimeout !== undefined && (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0)) {
-    throw new InputError('AGENT_MEMORY_LLM_TIMEOUT_MS must be a positive number');
-  }
-  const envTimeout = parsedTimeout === undefined ? undefined : Math.floor(parsedTimeout);
+  const envBaseUrl = process.env.AGENT_MEMORY_LLM_BASE_URL?.trim() || undefined;
+  const envModel = process.env.AGENT_MEMORY_LLM_MODEL?.trim() || undefined;
+  const envApiKey = process.env.AGENT_MEMORY_LLM_API_KEY?.trim() || undefined;
+  const envReasoning = process.env.AGENT_MEMORY_LLM_REASONING_EFFORT?.trim() || undefined;
+  const envTimeout = envNumber('AGENT_MEMORY_LLM_TIMEOUT_MS', 'timeoutMs');
+  const envTemperature = envNumber('AGENT_MEMORY_LLM_TEMPERATURE', 'temperature');
+  const envMaxTokens = envNumber('AGENT_MEMORY_LLM_MAX_TOKENS', 'maxTokens');
+  const envTopP = envNumber('AGENT_MEMORY_LLM_TOP_P', 'topP');
+
   const projectFile = settingsFile(root, 'project');
   const globalFile = resolve(root) === resolve(dirname(globalConfigPath()))
     ? projectFile
     : readJson(globalConfigPath());
+  const proj = readFileSettings(projectFile);
+  const glob = globalFile === projectFile ? proj : readFileSettings(globalFile);
+
+  // 环境变量或项目配置切换到不同 endpoint 时，不跨端点继承密钥、推理深度或私有请求体。
+  const useProject = !envBaseUrl || !proj.baseUrl || sameBaseUrl(envBaseUrl, proj.baseUrl);
+  const useGlobal = (!envBaseUrl || !glob.baseUrl || sameBaseUrl(envBaseUrl, glob.baseUrl))
+    && (!proj.baseUrl || !glob.baseUrl || sameBaseUrl(proj.baseUrl, glob.baseUrl));
+  const extraBody = (useGlobal && glob.extraBody) || (useProject && proj.extraBody)
+    ? { ...(useGlobal ? glob.extraBody : undefined), ...(useProject ? proj.extraBody : undefined) }
+    : undefined;
+
   return {
-    baseUrl: baseUrl || setting(projectFile, 'baseUrl') || setting(globalFile, 'baseUrl'),
-    model: model || setting(projectFile, 'model') || setting(globalFile, 'model'),
-    timeoutMs: envTimeout ?? timeoutSetting(projectFile) ?? timeoutSetting(globalFile),
+    baseUrl: envBaseUrl || proj.baseUrl || glob.baseUrl,
+    model: envModel || (useProject ? proj.model : undefined) || (useGlobal ? glob.model : undefined),
+    apiKey: envApiKey || (useProject ? proj.apiKey : undefined) || (useGlobal ? glob.apiKey : undefined),
+    reasoningEffort: envReasoning || (useProject ? proj.reasoningEffort : undefined) || (useGlobal ? glob.reasoningEffort : undefined),
+    temperature: envTemperature ?? (useProject ? proj.temperature : undefined) ?? (useGlobal ? glob.temperature : undefined),
+    maxTokens: envMaxTokens ?? (useProject ? proj.maxTokens : undefined) ?? (useGlobal ? glob.maxTokens : undefined),
+    topP: envTopP ?? (useProject ? proj.topP : undefined) ?? (useGlobal ? glob.topP : undefined),
+    timeoutMs: envTimeout ?? proj.timeoutMs ?? glob.timeoutMs,
+    extraBody,
   };
 }
 
@@ -261,52 +341,169 @@ export function parseMemoryHosts(value: string, allowNone = false): MemoryHost[]
   return memoryHosts.filter(host => selected.includes(host));
 }
 
-interface ConfigOptions { scope?: MemoryConfigScope; host?: string; baseUrl?: string; model?: string; timeoutMs?: number; yes?: boolean }
+type ModelFieldKey = 'baseUrl' | 'apiKey' | 'model' | 'reasoningEffort' | 'temperature' | 'maxTokens' | 'topP' | 'timeoutMs';
+const allModelKeys: readonly ModelFieldKey[] = [
+  'baseUrl', 'apiKey', 'model', 'reasoningEffort', 'temperature', 'maxTokens', 'topP', 'timeoutMs',
+];
 
+interface ConfigIo {
+  input: NodeJS.ReadableStream;
+  output: NodeJS.WritableStream;
+}
+
+export interface ConfigOptions {
+  scope?: MemoryConfigScope;
+  host?: string;
+  baseUrl?: string;
+  model?: string;
+  reasoningEffort?: string;
+  temperature?: number;
+  maxTokens?: number;
+  topP?: number;
+  timeoutMs?: number;
+  clearModel?: boolean;
+  yes?: boolean;
+  io?: ConfigIo;
+}
+
+async function askTextField(
+  ui: ReturnType<typeof createInterface>,
+  key: ModelFieldKey,
+  label: string,
+  current: string | undefined,
+  cleared: Set<ModelFieldKey>,
+  options: { emptyHint: string; secret?: boolean; validate?: (value: string) => string } = { emptyHint: 'optional' },
+): Promise<string | undefined> {
+  const hint = current ? (options.secret ? '[configured] (- to clear)' : `[${current}] (- to clear)`) : `[${options.emptyHint}]`;
+  const answer = (await ui.question(`${label} ${hint}: `)).trim();
+  if (!answer) return current;
+  if (answer === '-') {
+    cleared.add(key);
+    return undefined;
+  }
+  cleared.delete(key);
+  return options.validate ? options.validate(answer) : answer;
+}
+
+async function askNumberField(
+  ui: ReturnType<typeof createInterface>,
+  key: NumericSettingKey,
+  label: string,
+  current: number | undefined,
+  cleared: Set<ModelFieldKey>,
+  emptyHint: string,
+): Promise<number | undefined> {
+  const hint = current !== undefined ? `[${current}] (- to clear)` : `[${emptyHint}]`;
+  const answer = (await ui.question(`${label} ${hint}: `)).trim();
+  if (!answer) return current;
+  if (answer === '-') {
+    cleared.add(key);
+    return undefined;
+  }
+  cleared.delete(key);
+  return checkNumberRule(Number(answer), key, label);
+}
+
+/** 交互式或非交互式配置宿主 Hook 与用户外部 API 参数（不提供命令行明文 --api-key 传参）。 */
 export async function configureMemory(root: string, options: ConfigOptions) {
   const scope = options.scope ?? 'project';
   const file = settingsFile(root, scope);
+  const existing = readFileSettings(file);
   const hooks = memoryHosts.map(host => ({ host, ...hookFile(root, host, scope) }));
   const currentHosts = hooks.filter(hook => hook.configured).map(hook => hook.host);
-  let selected = options.host;
-  let baseUrl = options.baseUrl ?? setting(file, 'baseUrl');
-  let model = options.model ?? setting(file, 'model');
-  const timeoutMs = options.timeoutMs ?? timeoutSetting(file);
-  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
-    throw new InputError('Timeout must be a positive number of milliseconds');
+  const cleared = new Set<ModelFieldKey>(options.clearModel ? allModelKeys : []);
+
+  const optionBaseUrl = options.baseUrl === undefined ? undefined : validateBaseUrl(options.baseUrl);
+  const optionModel = options.model === undefined ? undefined : options.model.trim();
+  if (options.model !== undefined && !optionModel) throw new InputError('Model must be a non-empty string');
+  const optionReasoning = options.reasoningEffort === undefined ? undefined : options.reasoningEffort.trim();
+  if (options.reasoningEffort !== undefined && !optionReasoning) {
+    throw new InputError('Reasoning effort must be a non-empty string');
   }
+  const optionTemperature = options.temperature === undefined ? undefined : checkNumberRule(options.temperature, 'temperature', 'temperature');
+  const optionMaxTokens = options.maxTokens === undefined ? undefined : checkNumberRule(options.maxTokens, 'maxTokens', 'maxTokens');
+  const optionTopP = options.topP === undefined ? undefined : checkNumberRule(options.topP, 'topP', 'topP');
+  const optionTimeout = options.timeoutMs === undefined ? undefined : checkNumberRule(options.timeoutMs, 'timeoutMs', 'timeoutMs');
+
+  const base = options.clearModel ? undefined : existing;
+  let selected = options.host;
+  let baseUrl = optionBaseUrl ?? base?.baseUrl;
+  let apiKey = base?.apiKey;
+  let model = optionModel ?? base?.model;
+  let reasoningEffort = optionReasoning ?? base?.reasoningEffort;
+  let temperature = optionTemperature ?? base?.temperature;
+  let maxTokens = optionMaxTokens ?? base?.maxTokens;
+  let topP = optionTopP ?? base?.topP;
+  let timeoutMs = optionTimeout ?? base?.timeoutMs;
+
+  if (optionBaseUrl !== undefined) cleared.delete('baseUrl');
+  if (optionModel !== undefined) cleared.delete('model');
+  if (optionReasoning !== undefined) cleared.delete('reasoningEffort');
+  if (optionTemperature !== undefined) cleared.delete('temperature');
+  if (optionMaxTokens !== undefined) cleared.delete('maxTokens');
+  if (optionTopP !== undefined) cleared.delete('topP');
+  if (optionTimeout !== undefined) cleared.delete('timeoutMs');
+
   if (!options.yes) {
-    if (!process.stdin.isTTY || !process.stdout.isTTY) throw new InputError('Use an interactive terminal or pass --yes');
-    const ui = createInterface({ input: process.stdin, output: process.stdout });
+    if (!options.io && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+      throw new InputError('Use an interactive terminal or pass --yes');
+    }
+    const input = options.io?.input ?? process.stdin;
+    const output = options.io?.output ?? process.stdout;
+    const ui = createInterface({ input, output });
     try {
-      process.stdout.write(`\nAgent Memory (${scope})\n${scope === 'user' ? homedir() : root}\n\nAutomatic extraction\n`);
+      output.write(`\nAgent Memory (${scope})\n${scope === 'user' ? homedir() : root}\nSettings file: ${file.path}\n\nAutomatic extraction hooks\n`);
       for (const { host, configured } of hooks) {
-        process.stdout.write(`  ${configured ? '[x]' : '[ ]'} ${host.padEnd(7)} ${hosts[host].label}\n`);
+        output.write(`  ${configured ? '[x]' : '[ ]'} ${host.padEnd(7)} ${hosts[host].label}\n`);
       }
       selected ??= (await ui.question('Host names, all, or off [keep current]: ')).trim() || undefined;
       if (selected !== undefined) parseMemoryHosts(selected, true);
-      process.stdout.write('\nExtraction model (AGENT_MEMORY_LLM_* environment variables take precedence)\n');
-      baseUrl = (await ui.question(`Base URL${baseUrl ? ` [${baseUrl}]` : ' [environment]'}: `)).trim() || baseUrl;
-      model = (await ui.question(`Model${model ? ` [${model}]` : ' [environment]'}: `)).trim() || model;
+
+      output.write('\nUser API settings (OpenAI-compatible; AGENT_MEMORY_LLM_* env vars take precedence; enter "-" to clear)\n');
+      baseUrl = await askTextField(ui, 'baseUrl', 'Base URL', baseUrl, cleared, { emptyHint: 'skip / use env', validate: validateBaseUrl });
+      apiKey = await askTextField(ui, 'apiKey', 'API Key', apiKey, cleared, { emptyHint: 'optional / use env', secret: true });
+      model = await askTextField(ui, 'model', 'Model', model, cleared, { emptyHint: 'skip / use env' });
+      reasoningEffort = await askTextField(ui, 'reasoningEffort', 'Reasoning effort (none/minimal/low/medium/high/xhigh)', reasoningEffort, cleared);
+      temperature = await askNumberField(ui, 'temperature', 'Temperature (0-2)', temperature, cleared, 'optional');
+      maxTokens = await askNumberField(ui, 'maxTokens', 'Max tokens', maxTokens, cleared, 'optional');
+      topP = await askNumberField(ui, 'topP', 'Top P (0-1)', topP, cleared, 'optional');
+      timeoutMs = await askNumberField(ui, 'timeoutMs', 'Timeout ms', timeoutMs, cleared, '240000');
+
+      output.write(
+        `\nPreview (${file.path}):\n` +
+        `  Base URL: ${baseUrl ?? '(unset)'}\n` +
+        `  API Key: ${apiKey ? 'configured (redacted)' : '(unset)'}\n` +
+        `  Model: ${model ?? '(unset)'}\n` +
+        `  Reasoning effort: ${reasoningEffort ?? '(unset)'}\n` +
+        `  Temperature: ${temperature ?? '(unset)'}\n` +
+        `  Max tokens: ${maxTokens ?? '(unset)'}\n` +
+        `  Top P: ${topP ?? '(unset)'}\n` +
+        `  Timeout ms: ${timeoutMs ?? '(default 240000)'}\n`,
+      );
       if (!/^y(?:es)?$/i.test((await ui.question(`Save ${scope} settings? [y/N] `)).trim())) return { status: 'cancelled' };
     } finally {
       ui.close();
     }
   }
 
-  if (baseUrl !== undefined) {
-    if (!URL.canParse(baseUrl) || !['http:', 'https:'].includes(new URL(baseUrl).protocol)) {
-      throw new InputError('Base URL must start with http:// or https://');
-    }
-  }
   const enabled = selected === undefined ? currentHosts : parseMemoryHosts(selected, true);
   const updates = hooks.map(hook => hook.update(enabled.includes(hook.host)));
-  const content = {
-    ...file.content,
-    ...(baseUrl === undefined ? {} : { baseUrl }),
-    ...(model === undefined ? {} : { model }),
-    ...(options.timeoutMs === undefined ? {} : { timeoutMs: Math.floor(options.timeoutMs) }),
-  };
+  const content: JsonObject = { ...file.content };
+  if (options.clearModel) delete content.extraBody;
+  const fieldValues: Array<[ModelFieldKey, string | number | undefined]> = [
+    ['baseUrl', baseUrl],
+    ['apiKey', apiKey],
+    ['model', model],
+    ['reasoningEffort', reasoningEffort],
+    ['temperature', temperature],
+    ['maxTokens', maxTokens],
+    ['topP', topP],
+    ['timeoutMs', timeoutMs],
+  ];
+  for (const [key, value] of fieldValues) {
+    if (value !== undefined) content[key] = value;
+    else if (cleared.has(key)) delete content[key];
+  }
   if (JSON.stringify(content) !== JSON.stringify(file.content)) replaceJson({ ...file, content });
   for (const update of updates) if (update) replaceJson(update);
   const resolved = memoryModelSettings(scope === 'user' ? dirname(globalConfigPath()) : root);
@@ -316,6 +513,12 @@ export async function configureMemory(root: string, options: ConfigOptions) {
     settings_path: file.path,
     hosts: hooks.map(({ host, file }) => ({ host, configured: enabled.includes(host), path: file.path })),
     model_configured: !!(resolved.model && resolved.baseUrl),
+    api_key_configured: !!resolved.apiKey,
+    ...(resolved.reasoningEffort ? { reasoning_effort: resolved.reasoningEffort } : {}),
+    ...(resolved.temperature !== undefined ? { temperature: resolved.temperature } : {}),
+    ...(resolved.maxTokens !== undefined ? { max_tokens: resolved.maxTokens } : {}),
+    ...(resolved.topP !== undefined ? { top_p: resolved.topP } : {}),
+    ...(resolved.timeoutMs !== undefined ? { timeout_ms: resolved.timeoutMs } : {}),
     ...(enabled.includes('codex') ? { codex: 'Review and trust the hooks with /hooks or Settings > Hooks in Codex.' } : {}),
   };
 }

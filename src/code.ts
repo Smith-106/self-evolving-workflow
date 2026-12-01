@@ -19,6 +19,7 @@ const require = createRequire(import.meta.url);
 const writes = new Map<string, Promise<unknown>>();
 const PROGRESS_DELAY_MS = 2_000;
 const PROGRESS_INTERVAL_MS = 5_000;
+const PROGRESS_HEARTBEAT_MS = 15_000;
 const LOCK_HEARTBEAT_MS = 30_000;
 const LOCK_STALE_MS = 2 * 60 * 1000;
 const LOCK_EMPTY_GRACE_MS = 1_000;
@@ -35,6 +36,7 @@ const LOCK_ERROR_PATTERN = /file lock|locked by another|database is locked|SQLIT
 const TRANSIENT_DB_PATTERN = /CodeGraph not initialized|Database not found|Invalid CodeGraph directory|unable to open database/i;
 
 export class CodeIndexLockedError extends Error {}
+export class CodeIndexDeferredError extends NotFoundError {}
 
 interface ActiveLockHolder {
   pid: number | null;
@@ -74,12 +76,16 @@ function readJsonFile<T>(filePath: string): T | null {
 function parseLockPid(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  // SDK codegraph.lock 直接写十进制 PID（如 "12345"），JSON.parse 不会抛错但也没有 .pid 字段。
+  if (/^\d+$/.test(trimmed)) {
+    const direct = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(direct) && direct > 0 ? direct : null;
+  }
   try {
     const parsed = JSON.parse(trimmed) as { pid?: unknown };
-    if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid)) return parsed.pid;
+    if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) return parsed.pid;
   } catch {
-    const direct = Number.parseInt(trimmed, 10);
-    if (Number.isInteger(direct) && direct > 0) return direct;
+    /* ignore */
   }
   return null;
 }
@@ -133,22 +139,37 @@ function createStderrProgress(label: string, custom?: (progress: IndexProgress) 
 } {
   const startTime = Date.now();
   let active = false;
-  let lastPhase = '';
+  let activePhase = '';
+  let lastLoggedPhase = '';
   let lastLogAt = 0;
 
   const emit = (line: string) => {
     process.stderr.write(`[evolve:code] ${line}\n`);
   };
 
+  // 长耗时 scanning / SQLite 阶段 SDK 不会重复回调 onProgress，心跳提示当前阶段仍在进行。
+  const heartbeat = setInterval(() => {
+    if (!activePhase) return;
+    const now = Date.now();
+    if (now - Math.max(startTime, lastLogAt) < PROGRESS_HEARTBEAT_MS) return;
+    active = true;
+    lastLoggedPhase = activePhase;
+    lastLogAt = now;
+    const elapsedSec = Math.floor((now - startTime) / 1000);
+    emit(`${label}: ${activePhase} still running (${elapsedSec}s)...`);
+  }, PROGRESS_INTERVAL_MS);
+  heartbeat.unref?.();
+
   return {
     onProgress: (progress: IndexProgress) => {
       custom?.(progress);
+      activePhase = progress.phase;
       const now = Date.now();
       if (!active && now - startTime < PROGRESS_DELAY_MS) return;
       active = true;
-      const phaseChanged = progress.phase !== lastPhase;
+      const phaseChanged = progress.phase !== lastLoggedPhase;
       if (!phaseChanged && now - lastLogAt < PROGRESS_INTERVAL_MS) return;
-      lastPhase = progress.phase;
+      lastLoggedPhase = progress.phase;
       lastLogAt = now;
       if (progress.total > 0) {
         const pct = Math.min(100, Math.floor((progress.current / progress.total) * 100));
@@ -160,10 +181,45 @@ function createStderrProgress(label: string, custom?: (progress: IndexProgress) 
       }
     },
     finish: () => {
+      clearInterval(heartbeat);
       if (!active) return;
       emit(`${label}: completed in ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
     },
   };
+}
+
+interface GitCommandResult {
+  ok: boolean;
+  lines: string[];
+  errorReason: string | null;
+}
+
+function readGitLines(root: string, args: readonly string[], label: string, timeout: number): GitCommandResult {
+  try {
+    const output = execFileSync('git', args, {
+      cwd: root,
+      encoding: 'utf8',
+      timeout,
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    return {
+      ok: true,
+      lines: output.split(/\r?\n/).filter(line => line.trim().length > 0),
+      errorReason: null,
+    };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+    const message = error instanceof Error ? error.message : String(error);
+    if (err.killed || err.code === 'ETIMEDOUT' || err.signal) {
+      return { ok: false, lines: [], errorReason: `${label} timed out` };
+    }
+    if (err.code === 'ENOBUFS' || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || /maxBuffer/i.test(message)) {
+      return { ok: false, lines: [], errorReason: `${label} exceeded buffer limit` };
+    }
+    return { ok: false, lines: [], errorReason: null };
+  }
 }
 
 export function isInternalEvolveCodePath(path: string): boolean {
@@ -304,6 +360,22 @@ export class CodeGraph {
     }
   }
 
+  /**
+   * 判断未建库仓库在会话开启/检索前是否应跳过自动建库（如超大或超脏仓库）。
+   */
+  static shouldDeferInitialAutoBuild(root: string): boolean {
+    try {
+      const resolved = existsSync(root) ? realpathSync(root) : root;
+      if (!existsSync(resolved) || !statSync(resolved).isDirectory()) return false;
+      if (sdk().isInitialized(resolved)) return false;
+      const graph = new CodeGraph(resolved);
+      if (graph.hasIncompleteMarker()) return false;
+      return graph.autoRefreshDeferralReason({ includeWorkspaceFiles: true }) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   async build() {
     return this.write(() => this.withCrossProcessWriteLock(WRITE_LOCK_WAIT_MS, async () => {
       const { CodeGraph: SdkGraph, isInitialized } = sdk();
@@ -357,8 +429,11 @@ export class CodeGraph {
     }));
   }
 
+  /**
+   * 在自动刷新阈值与锁退避保护内增量刷新代码图（不再无条件全量扫描）。
+   */
   async refresh() {
-    await this.write(() => this.withFreshGraphLocked(() => undefined, { waitMs: WRITE_LOCK_WAIT_MS, allowReadFallback: false }));
+    await this.runAutoRefreshed(() => undefined, 'refresh');
   }
 
   async search(query: string, limit?: number, options: { paths?: readonly string[] } = {}) {
@@ -504,36 +579,18 @@ export class CodeGraph {
         windowsHide: true,
       }).trim();
       if (!head) return null;
-      const status = execFileSync('git', ['status', '--porcelain'], {
-        cwd: this.root,
-        encoding: 'utf8',
-        timeout: 10000,
-        maxBuffer: 10 * 1024 * 1024,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      const dirtyCount = status.split(/\r?\n/).filter(line => line.trim().length > 0).length;
-      return { head, clean: dirtyCount === 0, dirtyCount };
+      const dirty = this.gitDirtyStatus();
+      if (!dirty.ok) return null;
+      return { head, clean: dirty.count === 0, dirtyCount: dirty.count };
     } catch {
       return null;
     }
   }
 
-  private gitDirtyPathCount(): number {
-    if (!existsSync(join(this.root, '.git'))) return 0;
-    try {
-      const status = execFileSync('git', ['status', '--porcelain'], {
-        cwd: this.root,
-        encoding: 'utf8',
-        timeout: 10000,
-        maxBuffer: 10 * 1024 * 1024,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      return status.split(/\r?\n/).filter(line => line.trim().length > 0).length;
-    } catch {
-      return 0;
-    }
+  private gitDirtyStatus(): { ok: boolean; count: number; errorReason: string | null } {
+    if (!existsSync(join(this.root, '.git'))) return { ok: true, count: 0, errorReason: null };
+    const result = readGitLines(this.root, ['status', '--porcelain'], 'git status', 10_000);
+    return { ok: result.ok, count: result.lines.length, errorReason: result.errorReason };
   }
 
   private saveSyncState(before: GitSnapshot | null) {
@@ -626,23 +683,41 @@ export class CodeGraph {
     }
   }
 
-  private autoRefreshDeferralReason(): string | null {
+  private autoRefreshDeferralReason(options: { includeWorkspaceFiles?: boolean } = {}): string | null {
     try {
       const dbBytes = statSync(sdk().getDatabasePath(this.root)).size;
       if (dbBytes >= this.autoRefreshMaxDbBytes) {
         return `index size ${(dbBytes / (1024 * 1024)).toFixed(0)} MB >= ${(this.autoRefreshMaxDbBytes / (1024 * 1024)).toFixed(0)} MB`;
       }
     } catch { /* ignore */ }
-    const dirtyCount = this.gitDirtyPathCount();
-    if (dirtyCount > 0 && dirtyCount >= this.autoRefreshMaxDirtyPaths) {
-      return `${dirtyCount} uncommitted paths >= ${this.autoRefreshMaxDirtyPaths}`;
+    const dirty = this.gitDirtyStatus();
+    if (dirty.errorReason) return dirty.errorReason;
+    if (dirty.count > 0 && dirty.count >= this.autoRefreshMaxDirtyPaths) {
+      return `${dirty.count} uncommitted paths >= ${this.autoRefreshMaxDirtyPaths}`;
+    }
+    if (options.includeWorkspaceFiles && this.autoRefreshMaxFiles > 0 && existsSync(join(this.root, '.git'))) {
+      const listing = readGitLines(this.root, ['ls-files', '--cached', '--others', '--exclude-standard'], 'git file listing', 5_000);
+      if (listing.errorReason) return listing.errorReason;
+      const fileCount = listing.lines.filter(path => !isInternalEvolveCodePath(path)).length;
+      if (listing.ok && fileCount >= this.autoRefreshMaxFiles) {
+        return `${fileCount} workspace files >= ${this.autoRefreshMaxFiles}`;
+      }
     }
     return null;
   }
 
   private async read<T>(run: (graph: Graph) => T | Promise<T>): Promise<T> {
     if (!this.autoRefresh) return this.withReadOnlyGraph(run);
-    if (sdk().isInitialized(this.root) && !this.hasIncompleteMarker()) {
+    return this.runAutoRefreshed(run, 'query');
+  }
+
+  private async runAutoRefreshed<T>(
+    run: (graph: Graph) => T | Promise<T>,
+    mode: 'query' | 'refresh',
+  ): Promise<T> {
+    const snapshotAction = mode === 'refresh' ? 'keeping' : 'querying';
+    const incompleteMarker = this.hasIncompleteMarker();
+    if (sdk().isInitialized(this.root) && !incompleteMarker) {
       const cleanSkip = this.canSkipCleanSync();
       let deferReason = cleanSkip ? null : this.autoRefreshDeferralReason();
       if (cleanSkip || deferReason !== null || this.autoRefreshMaxFiles > 0) {
@@ -653,7 +728,7 @@ export class CodeGraph {
           const incomplete = this.isIncompleteBuild(graph);
           const fileCount = incomplete ? 0 : graph.getStats().fileCount;
           if (!incomplete && (cleanSkip || fileCount > 0)) {
-            if (!cleanSkip && deferReason === null && fileCount >= this.autoRefreshMaxFiles) {
+            if (!cleanSkip && deferReason === null && this.autoRefreshMaxFiles > 0 && fileCount >= this.autoRefreshMaxFiles) {
               deferReason = `${fileCount} indexed files >= ${this.autoRefreshMaxFiles}`;
             }
             ready = cleanSkip || deferReason !== null;
@@ -664,7 +739,7 @@ export class CodeGraph {
         }
         if (graph && ready) {
           if (!cleanSkip && deferReason) {
-            console.warn(`[evolve:code] Skipping auto-refresh (${deferReason}); querying existing snapshot. Run "evolve code sync" to refresh.`);
+            console.warn(`[evolve:code] Skipping auto-refresh (${deferReason}); ${snapshotAction} existing snapshot. Run "evolve code sync" to refresh.`);
           }
           try {
             return await run(graph);
@@ -676,8 +751,22 @@ export class CodeGraph {
         }
         graph?.close();
       }
+    } else if (!incompleteMarker) {
+      const deferReason = this.autoRefreshDeferralReason({ includeWorkspaceFiles: true });
+      if (deferReason !== null) {
+        const message = `[evolve:code] Skipping auto-refresh (${deferReason}); run "evolve code build" to initialize.`;
+        if (mode === 'refresh') {
+          console.warn(message);
+          return undefined as T;
+        }
+        throw new CodeIndexDeferredError(message);
+      }
     }
-    return this.write(() => this.withFreshGraphLocked(run, { waitMs: READ_LOCK_WAIT_MS, allowReadFallback: true }));
+    return this.write(() => this.withFreshGraphLocked(run, {
+      waitMs: READ_LOCK_WAIT_MS,
+      allowReadFallback: true,
+      snapshotAction,
+    }));
   }
 
   private async withReadOnlyGraph<T>(run: (graph: Graph) => T | Promise<T>): Promise<T> {
@@ -723,9 +812,10 @@ export class CodeGraph {
 
   private async withFreshGraphLocked<T>(
     run: (graph: Graph) => T | Promise<T>,
-    options: { waitMs: number; allowReadFallback: boolean },
+    options: { waitMs: number; allowReadFallback: boolean; snapshotAction?: 'keeping' | 'querying' },
   ): Promise<T> {
     const dir = this.codeGraphDir();
+    const snapshotAction = options.snapshotAction ?? 'querying';
     const fallbackReadOnly = async (reason: CodeIndexLockedError): Promise<T> => {
       if (!options.allowReadFallback || !sdk().isInitialized(this.root)) throw reason;
       let graph: Graph;
@@ -736,7 +826,7 @@ export class CodeGraph {
       }
       try {
         if (graph.getStats().fileCount <= 0) throw reason;
-        console.warn(`[evolve:code] ${reason.message}; querying existing snapshot.`);
+        console.warn(`[evolve:code] ${reason.message}; ${snapshotAction} existing snapshot.`);
         return await run(graph);
       } catch (error) {
         throw toCodeIndexLockedError(error, dir) ?? error;
@@ -779,7 +869,7 @@ export class CodeGraph {
         } catch (error) {
           const lockError = toCodeIndexLockedError(error, dir);
           if (lockError && options.allowReadFallback && active.getStats().fileCount > 0) {
-            console.warn(`[evolve:code] ${lockError.message}; querying existing snapshot.`);
+            console.warn(`[evolve:code] ${lockError.message}; ${snapshotAction} existing snapshot.`);
             return await run(active);
           }
           throw lockError ?? error;

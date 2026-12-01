@@ -37,5 +37,5 @@ Wiki 维护遵循三大常规动作：**Ingest（摄入）**、**Query（检索�
 | 精确读取单条或批量记忆 | `evolve kb get <id\|q-N:idx>... [--pick <n,...>]` | 支持 8+ 位短前缀或 `q-N:idx` / `--pick` 批量展开全文并自动关联 `--reads` 溯源 |
 | 查看记忆旧版本 | `evolve kb history <memory-id>` | `kb update` 覆盖或 `kb delete` 删除前的内容会归档到 `memory_history`，已删除记录也可查回 |
 | 追溯原始对话来源 | `evolve kb sources <memory-id>` / `evolve kb conversation <id> --host <host> [--page <n>]` | 分页查看原始对话上下文 |
-| 从消息文件抽取 L1 记忆 | `evolve kb extract <messages.json> --session <id> [--mode chat\|code]` | 需配置模型接口（`AGENT_MEMORY_LLM_BASE_URL`、`AGENT_MEMORY_LLM_MODEL`、`AGENT_MEMORY_LLM_API_KEY`） |
+| 从消息文件抽取 L1 记忆 | `evolve kb extract <messages.json> --session <id> [--mode chat\|code]` | 需通过交互式 `evolve kb config`、编辑 `config.json` 或 `AGENT_MEMORY_LLM_*` 配置外部 OpenAI 兼容接口（`baseUrl`/`apiKey`/`model`/`reasoningEffort`/`temperature`/`maxTokens`/`topP`/`timeoutMs`） |
 | 配置与同步多宿主会话 | `evolve kb config --host <codex\|claude\|agy\|all\|off>`、`evolve kb sync --host <codex\|claude\|agy\|all> [--session <id>]` | 支持 Codex CLI、Claude Code 与 Antigravity 会话历史增量抽取 |
