@@ -2,6 +2,22 @@
 
 All notable changes to `self-evolving-workflow` are documented in this file.
 
+## [0.8.1] - 2026-12-01
+
+### 中文说明
+
+- **外部 OpenAI 兼容 API 配置扩展与凭证隔离**：扩展 `evolve kb config`（交互式 TUI、`-` 清空字段、脱敏预览及 `--reasoning-effort` / `--temperature` / `--max-tokens` / `--top-p` / `--clear-model`，拒绝明文 `--api-key`）、`config.json` 与 `AGENT_MEMORY_LLM_*` 环境变量（支持 `apiKey`、`reasoningEffort`、`temperature`、`maxTokens`、`topP`、`extraBody`），在切换 `baseUrl` 时隔离不同端点的凭证与模型私有参数，并增强 `kb doctor` 与模型请求转发。
+- **CodeGraph 大库保护与未建库延期退避**：新增 `CodeGraph.shouldDeferInitialAutoBuild()` 与 `CodeIndexDeferredError`，使 `CodeGraph.refresh()` 复用自动刷新阈值与锁退避保护；修复纯数字 `codegraph.lock` PID 解析，新增 15 秒长阶段进度心跳，并在混合检索（`unifiedSearch` / `search`）与 `--liftoff-only` 预检中优雅降级。
+- **Windows 测试清理修复**：将 `test/knowledge-pipeline.test.mjs` 临时目录清理从同步 `rmSync` 改为异步 `fs/promises.rm`，确保正确等待已分离 worker 退出并避免 `EBUSY`。
+- **验证**：`npm test` 156/156 通过、`npm run test:ew-layout` 通过、`npm run test:release-gate-flow` 通过（`candidate_passed: true`、`rollback: verified`）、`skill validate --all` 32/32 通过、`npm pack --dry-run` 354 个文件（8.6 MB）。
+
+### English Summary
+
+- **Extended External OpenAI-Compatible API Config & Endpoint Isolation**: Added `apiKey`, `reasoningEffort`, `temperature`, `maxTokens`, `topP`, and `extraBody` support across interactive `evolve kb config` TUI (with `-` field clearing, secret redaction, `--reasoning-effort`/`--temperature`/`--max-tokens`/`--top-p`/`--clear-model`, and no plaintext `--api-key`), `config.json`, `AGENT_MEMORY_LLM_*` env vars, `kb doctor`, and model requests, isolating credentials and model-specific parameters when switching `baseUrl`.
+- **CodeGraph Protection & Uninitialized Repo Deferral**: Added `CodeGraph.shouldDeferInitialAutoBuild()` and `CodeIndexDeferredError`, routed `CodeGraph.refresh()` through auto-refresh threshold/lock safeguards, fixed decimal PID parsing in `codegraph.lock`, added a 15s progress heartbeat for long indexing phases, and degraded gracefully in mixed search and `--liftoff-only` prechecks.
+- **Windows Test Cleanup Fix**: Switched `test/knowledge-pipeline.test.mjs` temp fixture cleanup from `rmSync` to `fs/promises.rm` so retries wait cleanly for detached workers on Windows.
+- **Verification**: `npm test` 156/156 passed; `npm run test:ew-layout` passed; `npm run test:release-gate-flow` passed (`candidate_passed: true`, `rollback: verified`); `skill validate --all` 32/32 passed; `npm pack --dry-run` 354 files (8.6 MB unpacked).
+
 ## [0.8.0] - 2026-11-28
 
 ### 中文说明
