@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from '../dist/common.js';
 import { test } from 'node:test';
 import { cli, fixture } from './evolve-workflow-support.mjs';
 import { evolveSessionReceipt, readEvolveSessions, workflowDbPath } from '../dist/workflow-runtime.js';
 import { parseReceipt } from '../dist/closeout.js';
+import { renameWithRetry } from '../dist/workflow-install.js';
 
 function readBound(f, session, run) {
   f.evolve('run', 'read', 'skill', run.run_id, '--session', session);
@@ -766,6 +767,102 @@ test('Plugin install and export create host-valid bundles for claude, codex, and
     assert.throws(() => execFileSync(process.execPath, [cli, 'update', '--path', 'out'], {
       cwd: f.root, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     }), /--path is only supported/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('renameWithRetry retries transient Windows lock errors and fails fast otherwise', () => {
+  const f = fixture('evolve-rename-retry-');
+  try {
+    const src = join(f.root, 'staged-dir');
+    const dest = join(f.root, 'target-dir');
+    mkdirSync(src, { recursive: true });
+    writeFileSync(join(src, 'SKILL.md'), '# test\n', 'utf8');
+
+    const transientCodes = ['EPERM', 'EBUSY', 'EACCES'];
+    const slept = [];
+    let attempts = 0;
+    renameWithRetry(src, dest, {
+      platform: 'win32',
+      delaysMs: [10, 20, 40, 80],
+      sleep: ms => slept.push(ms),
+      rename(from, to) {
+        attempts += 1;
+        if (attempts <= transientCodes.length) {
+          throw Object.assign(new Error(`transient ${transientCodes[attempts - 1]}`), {
+            code: transientCodes[attempts - 1],
+          });
+        }
+        renameSync(from, to);
+      },
+    });
+    assert.equal(attempts, 4);
+    assert.deepEqual(slept, [10, 20, 40]);
+    assert.equal(existsSync(src), false);
+    assert.equal(readFileSync(join(dest, 'SKILL.md'), 'utf8'), '# test\n');
+
+    // Exercises default Atomics.wait sleepSync path with a minimal delay.
+    let realSleepAttempts = 0;
+    const dest2 = join(f.root, 'target-dir-2');
+    renameWithRetry(dest, dest2, {
+      platform: 'win32',
+      delaysMs: [1],
+      rename(from, to) {
+        realSleepAttempts += 1;
+        if (realSleepAttempts === 1) {
+          throw Object.assign(new Error('transient EPERM'), { code: 'EPERM' });
+        }
+        renameSync(from, to);
+      },
+    });
+    assert.equal(realSleepAttempts, 2);
+    assert.equal(readFileSync(join(dest2, 'SKILL.md'), 'utf8'), '# test\n');
+
+    // Stops after bounded retries and rethrows the original error.
+    const exhaustedSlept = [];
+    let exhaustedAttempts = 0;
+    assert.throws(() => renameWithRetry('a', 'b', {
+      platform: 'win32',
+      delaysMs: [5, 10],
+      sleep: ms => exhaustedSlept.push(ms),
+      rename() {
+        exhaustedAttempts += 1;
+        throw Object.assign(new Error('still locked'), { code: 'EPERM' });
+      },
+    }), /still locked/);
+    assert.equal(exhaustedAttempts, 3);
+    assert.deepEqual(exhaustedSlept, [5, 10]);
+
+    // Non-transient error codes fail immediately on Windows.
+    const nonTransientSlept = [];
+    let nonTransientAttempts = 0;
+    assert.throws(() => renameWithRetry('a', 'b', {
+      platform: 'win32',
+      delaysMs: [5, 10],
+      sleep: ms => nonTransientSlept.push(ms),
+      rename() {
+        nonTransientAttempts += 1;
+        throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      },
+    }), /missing/);
+    assert.equal(nonTransientAttempts, 1);
+    assert.deepEqual(nonTransientSlept, []);
+
+    // Non-Windows platforms do not retry EPERM.
+    const posixSlept = [];
+    let posixAttempts = 0;
+    assert.throws(() => renameWithRetry('a', 'b', {
+      platform: 'linux',
+      delaysMs: [5, 10],
+      sleep: ms => posixSlept.push(ms),
+      rename() {
+        posixAttempts += 1;
+        throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+      },
+    }), /permission denied/);
+    assert.equal(posixAttempts, 1);
+    assert.deepEqual(posixSlept, []);
   } finally {
     f.cleanup();
   }

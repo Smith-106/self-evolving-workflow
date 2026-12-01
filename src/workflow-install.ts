@@ -228,14 +228,69 @@ function readManifest(path: string): InstallManifest {
   return { schema_version: INSTALL_MANIFEST_VERSION, targets: {} };
 }
 
+const WIN32_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200, 400] as const;
+const RM_RETRY_OPTIONS = { maxRetries: 5, retryDelay: 50 } as const;
+
+let sleepBuffer: Int32Array | undefined;
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  sleepBuffer ??= new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(sleepBuffer, 0, 0, ms);
+}
+
+export interface RenameRetryOptions {
+  platform?: NodeJS.Platform;
+  delaysMs?: readonly number[];
+  rename?: (from: string, to: string) => void;
+  sleep?: (ms: number) => void;
+}
+
+/**
+ * Windows 下刚写入的目录或文件可能被 Defender 或宿主文件监听器短暂占用，
+ * 导致 MoveFileExW 瞬时返回 EPERM / EBUSY / EACCES；仅在 win32 对瞬态锁码做短退避重试。
+ */
+export function renameWithRetry(from: string, to: string, options: RenameRetryOptions = {}): void {
+  const platform = options.platform ?? process.platform;
+  const delays = options.delaysMs ?? RENAME_RETRY_DELAYS_MS;
+  const rename = options.rename ?? renameSync;
+  const sleep = options.sleep ?? sleepSync;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      const retryable = platform === 'win32' && typeof code === 'string' && WIN32_TRANSIENT_RENAME_CODES.has(code);
+      if (!retryable || attempt >= delays.length) throw error;
+      sleep(delays[attempt]);
+    }
+  }
+}
+
+function replacePathAtomic(staged: string, dest: string, backup: string | undefined): void {
+  if (!backup) {
+    renameWithRetry(staged, dest);
+    return;
+  }
+  renameWithRetry(dest, backup);
+  try {
+    renameWithRetry(staged, dest);
+  } catch (error) {
+    if (!existsSync(dest) && existsSync(backup)) renameWithRetry(backup, dest);
+    throw error;
+  }
+}
+
 function writeJsonAtomic(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
   const temp = join(dirname(path), `.evolve-json-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`);
   try {
     writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', 'utf8');
-    renameSync(temp, path);
+    renameWithRetry(temp, path);
   } finally {
-    rmSync(temp, { force: true });
+    rmSync(temp, { force: true, ...RM_RETRY_OPTIONS });
   }
 }
 
@@ -478,21 +533,14 @@ function installAgentsToTarget(
         const staged = join(stage, rendered.fileName);
         writeFileSync(staged, rendered.content, 'utf8');
         if (exists) {
-          const backup = join(stage, `${rendered.fileName}.backup`);
-          renameSync(dest, backup);
-          try {
-            renameSync(staged, dest);
-          } catch (error) {
-            if (!existsSync(dest) && existsSync(backup)) renameSync(backup, dest);
-            throw error;
-          }
+          replacePathAtomic(staged, dest, join(stage, `${rendered.fileName}.backup`));
           upgraded.push(name);
         } else {
-          renameSync(staged, dest);
+          replacePathAtomic(staged, dest, undefined);
           installed.push(name);
         }
       } finally {
-        if (dirname(stage) === agentsDir) rmSync(stage, { recursive: true, force: true });
+        if (dirname(stage) === agentsDir) rmSync(stage, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
       }
       const prev = agentRecords[name];
       agentRecords[name] = {
@@ -532,7 +580,7 @@ function installAgentsToTarget(
         if (dirname(realpathSync(dest)) !== realpathSync(agentsDir)) {
           throw new InputError('Prune target must be inside the agents directory: ' + name);
         }
-        rmSync(dest, { force: true });
+        rmSync(dest, { force: true, ...RM_RETRY_OPTIONS });
         pruned.push(name);
       }
       delete agentRecords[name];
@@ -591,21 +639,14 @@ function installSkillsToTarget(
         const staged = join(stage, name);
         cpSync(sourceDir, staged, { recursive: true, force: false, errorOnExist: true });
         if (exists) {
-          const backup = join(stage, `${name}.backup`);
-          renameSync(dest, backup);
-          try {
-            renameSync(staged, dest);
-          } catch (error) {
-            if (!existsSync(dest) && existsSync(backup)) renameSync(backup, dest);
-            throw error;
-          }
+          replacePathAtomic(staged, dest, join(stage, `${name}.backup`));
           upgraded.push(name);
         } else {
-          renameSync(staged, dest);
+          replacePathAtomic(staged, dest, undefined);
           installed.push(name);
         }
       } finally {
-        if (dirname(stage) === skillsDir) rmSync(stage, { recursive: true, force: true });
+        if (dirname(stage) === skillsDir) rmSync(stage, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
       }
       const prev = skillRecords[name];
       skillRecords[name] = {
@@ -652,7 +693,7 @@ function installSkillsToTarget(
         if (dirname(realpathSync(dest)) !== realpathSync(skillsDir)) {
           throw new InputError('Prune target must be inside the skills directory: ' + name);
         }
-        rmSync(dest, { recursive: true, force: true });
+        rmSync(dest, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
         pruned.push(name);
       }
       delete skillRecords[name];
@@ -1332,17 +1373,10 @@ function installPluginBundleDir(
 
     if (!exists || shouldReplace) {
       if (exists) {
-        const backup = join(stage, `${PLUGIN_NAME}.backup`);
-        renameSync(pluginDir, backup);
-        try {
-          renameSync(staged, pluginDir);
-        } catch (error) {
-          if (!existsSync(pluginDir) && existsSync(backup)) renameSync(backup, pluginDir);
-          throw error;
-        }
+        replacePathAtomic(staged, pluginDir, join(stage, `${PLUGIN_NAME}.backup`));
         actionStatus = 'upgraded';
       } else {
-        renameSync(staged, pluginDir);
+        replacePathAtomic(staged, pluginDir, undefined);
         actionStatus = 'installed';
       }
     }
@@ -1355,7 +1389,7 @@ function installPluginBundleDir(
       agents,
     };
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    rmSync(stage, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
   }
 }
 
@@ -1535,21 +1569,14 @@ export function syncProjectSkills(
           const staged = join(stage, name);
           cpSync(sourceDir, staged, { recursive: true, force: false, errorOnExist: true });
           if (exists) {
-            const backup = join(stage, `${name}.backup`);
-            renameSync(dest, backup);
-            try {
-              renameSync(staged, dest);
-            } catch (error) {
-              if (!existsSync(dest) && existsSync(backup)) renameSync(backup, dest);
-              throw error;
-            }
+            replacePathAtomic(staged, dest, join(stage, `${name}.backup`));
             upgraded.push(name);
           } else {
-            renameSync(staged, dest);
+            replacePathAtomic(staged, dest, undefined);
             installed.push(name);
           }
         } finally {
-          if (dirname(stage) === skillsDir) rmSync(stage, { recursive: true, force: true });
+          if (dirname(stage) === skillsDir) rmSync(stage, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
         }
         const prev = skillRecords[name];
         skillRecords[name] = {
@@ -1736,7 +1763,7 @@ export function pluginStatus(root: string, options: { scope?: InstallScope; host
       stagePluginContents(staged, host, selectedSkills, agents);
       bundleHash = directorySha256(staged);
     } finally {
-      rmSync(stage, { recursive: true, force: true });
+      rmSync(stage, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
     }
     const diskHash = onDisk ? directorySha256(resolved.pluginDir) : undefined;
     const status = !onDisk ? 'not_installed' : diskHash === bundleHash ? 'up_to_date' : 'outdated';
