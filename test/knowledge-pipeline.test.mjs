@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -20,8 +21,8 @@ import { collectHistorySignals } from '../dist/history-signals.js';
 
 function temp(t) {
   const root = mkdtempSync(join(tmpdir(), 'evolve-pipeline-'));
-  // A detached worker can still be exiting with the fixture cwd open on Windows.
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }));
+  // A detached worker can still be exiting with the fixture cwd open on Windows; async rm honors maxRetries on rmdir EBUSY.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }));
   return root;
 }
 
