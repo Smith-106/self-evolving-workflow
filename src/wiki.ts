@@ -184,6 +184,12 @@ export class Wiki {
     }
   }
 
+  private warnReadonlyFallback(context: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/readonly|EROFS|EACCES/i.test(message)) return;
+    console.warn(`[evolve:wiki] ${context}: ${message}`);
+  }
+
   private ensureIndexPath(): string | undefined {
     const existing = this.readableIndexPath();
     if (!existing) {
@@ -191,7 +197,8 @@ export class Wiki {
       try {
         this.build();
         return this.indexPath;
-      } catch {
+      } catch (error) {
+        this.warnReadonlyFallback('Failed to initialize index.db; falling back to in-memory search', error);
         return undefined;
       }
     }
@@ -199,8 +206,9 @@ export class Wiki {
     if (existing === this.indexPath && this.hasWiki() && this.isIndexStale(existing)) {
       try {
         this.build();
-      } catch {
-        // 只读环境保留现有可读索引。
+      } catch (error) {
+        // 只读环境保留现有可读索引；非只读异常记录告警。
+        this.warnReadonlyFallback('Failed to refresh stale index.db; serving existing snapshot', error);
       }
     }
     return existing;
@@ -288,8 +296,9 @@ export class Wiki {
       db = openDb(indexPath);
       this.ensureUsageColumns(db);
       transaction(db, () => run(db!));
-    } catch {
-      // 只读索引或锁冲突时静默降级，不阻塞检索。
+    } catch (error) {
+      // 只读索引或锁冲突时降级，其余错误打印告警。
+      this.warnReadonlyFallback('Usage tracking write failed', error);
     } finally {
       db?.close();
     }
@@ -320,14 +329,18 @@ export class Wiki {
 
   recordFeedback(pageId: string, outcome: KnowledgeOutcome, body = '', updatedAt = new Date().toISOString(), now = new Date().toISOString()): void {
     if (!pageId) return;
-    const column = outcome === 'adopted' || outcome === 'helpful'
-      ? 'helpful_count'
-      : outcome === 'conflict'
-        ? 'conflict_count'
-        : 'ineffective_count';
     this.withUsageWriter(db => {
       db.prepare(`INSERT OR IGNORE INTO wiki_usage (page_id, content_hash, content_changed_at) VALUES (?, ?, ?)`)
         .run(pageId, computeUsageContentHash(body), updatedAt);
+      if (outcome === 'not_applicable') {
+        db.prepare('UPDATE wiki_usage SET last_feedback_at = ? WHERE page_id = ?').run(now, pageId);
+        return;
+      }
+      const column = outcome === 'adopted' || outcome === 'helpful'
+        ? 'helpful_count'
+        : outcome === 'conflict'
+          ? 'conflict_count'
+          : 'ineffective_count';
       db.prepare(`UPDATE wiki_usage SET ${column} = ${column} + 1, last_feedback_at = ? WHERE page_id = ?`)
         .run(now, pageId);
     });

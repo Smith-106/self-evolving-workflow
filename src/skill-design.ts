@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { recordCandidateRoute } from './closeout.js';
-import { InputError, LEGACY_AGENT_MEMORY_DIR, requireText, resolveEvolveStorage } from './common.js';
+import { InputError, LEGACY_AGENT_MEMORY_DIR, requireText, resolveEvolveStorage, stripBom, writeJsonAtomic } from './common.js';
 import type { SkillRouteDecision } from './skill-route.js';
 import { draftSkillAddition } from './skill-addition.js';
 import { changeSkillVersion, replaySkillAddition, replaySkillPackage } from './skill-replay.js';
@@ -110,7 +110,7 @@ function writeOnce(path: string, content: string): boolean {
 function readTask(root: string, id: string): SkillDesignTask {
   const path = taskPath(root, id);
   if (!existsSync(path)) throw new InputError(`Skill design task not found: ${id}`);
-  const task = object(JSON.parse(readFileSync(path, 'utf8')), 'Skill design task') as Partial<SkillDesignTask>;
+  const task = object(JSON.parse(stripBom(readFileSync(path, 'utf8'))), 'Skill design task') as Partial<SkillDesignTask>;
   if (task.schema_version !== SKILL_DESIGN_TASK_VERSION || task.id !== id || task.route !== 'skill-design') {
     throw new InputError(`Invalid Skill design task: ${id}`);
   }
@@ -120,7 +120,7 @@ function readTask(root: string, id: string): SkillDesignTask {
 function readReceipt(root: string, id: string): SkillDesignReceipt {
   const path = receiptPath(root, id);
   if (!existsSync(path)) throw new InputError(`Skill design receipt not found: ${id}`);
-  const receipt = object(JSON.parse(readFileSync(path, 'utf8')), 'Skill design receipt') as Partial<SkillDesignReceipt>;
+  const receipt = object(JSON.parse(stripBom(readFileSync(path, 'utf8'))), 'Skill design receipt') as Partial<SkillDesignReceipt>;
   if (receipt.schema_version !== SKILL_DESIGN_RECEIPT_VERSION || receipt.id !== id ||
       !receipt.design || receipt.design.schema_version !== 'skill-design/1.0') {
     throw new InputError(`Invalid Skill design receipt: ${id}`);
@@ -129,8 +129,7 @@ function readReceipt(root: string, id: string): SkillDesignReceipt {
 }
 
 function saveReceipt(root: string, receipt: SkillDesignReceipt): void {
-  const path = receiptPath(root, receipt.id);
-  writeFileSync(path, JSON.stringify(receipt, null, 2) + '\n');
+  writeJsonAtomic(receiptPath(root, receipt.id), receipt);
 }
 
 export function createSkillDesignTask(root: string, input: {

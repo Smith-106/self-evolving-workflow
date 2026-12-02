@@ -3,14 +3,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   mkdirSync, readFileSync, readdirSync, realpathSync,
-  renameSync, rmSync, statSync, writeFileSync,
+  statSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { evolvePath, InputError } from './common.js';
+import { evolvePath, InputError, writeJsonAtomic } from './common.js';
 import type { MemoryHost } from './memory-config.js';
 import { releaseMemoryFileLock, tryMemoryFileLock, type MemoryFileLock } from './memory-file-lock.js';
 
@@ -122,8 +122,13 @@ export function readMemoryHookJobs(root: string): MemoryHookJob[] {
   try { names = readdirSync(directory); }
   catch (error) { if (errorCode(error) === 'ENOENT') return []; throw error; }
   return names.filter(name => /^[a-f0-9]{64}\.json$/.test(name)).flatMap(name => {
-    const job = readJob(join(directory, name));
-    return job ? [job] : [];
+    try {
+      const job = readJob(join(directory, name));
+      return job ? [job] : [];
+    } catch (error) {
+      console.warn(`[memory-hook-jobs] Skipping corrupt hook job (${name}): ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
   }).sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
 }
 
@@ -134,13 +139,7 @@ export function hasPendingMemoryHookJobs(root: string): boolean {
 function writeJob(root: string, job: MemoryHookJob): void {
   const directory = memoryHookJobsPath(root);
   mkdirSync(directory, { recursive: true });
-  const temporary = join(directory, `.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(temporary, JSON.stringify(job, null, 2) + '\n', { flag: 'wx' });
-    renameSync(temporary, join(directory, `${job.id}.json`));
-  } finally {
-    rmSync(temporary, { force: true });
-  }
+  writeJsonAtomic(join(directory, `${job.id}.json`), job);
 }
 
 async function withJobLock<T>(root: string, id: string, action: () => T): Promise<T> {
@@ -164,7 +163,12 @@ export async function enqueueMemoryHook(
     event, path: target.path, size: info?.size, mtime: info?.mtimeMs, ...storage,
   })).digest('hex');
   return withJobLock(root, id, () => {
-    const previous = readJob(join(memoryHookJobsPath(root), `${id}.json`));
+    let previous: MemoryHookJob | undefined;
+    try {
+      previous = readJob(join(memoryHookJobsPath(root), `${id}.json`));
+    } catch (error) {
+      console.warn(`[memory-hook-jobs] Replacing unreadable hook job (${id}): ${error instanceof Error ? error.message : String(error)}`);
+    }
     if (previous?.fingerprint === fingerprint && previous.state !== 'failed') return { job: previous, queued: false };
     const now = new Date().toISOString();
     const job: MemoryHookJob = {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { InputError, openDb, transaction } from './common.js';
+import { InputError, RM_RETRY_OPTIONS, openDb, transaction } from './common.js';
 
 export interface MemoryFileLock { path: string; contents: string }
 
@@ -58,7 +58,7 @@ export function tryMemoryFileLock(path: string): MemoryFileLock | undefined {
         if (Date.now() - info.mtimeMs < 5_000) return;
       }
       // 比较、回收和下一次创建始终处于同一个跨进程事务中。
-      if (readText(path) === previous) rmSync(path, { force: true });
+      if (readText(path) === previous) rmSync(path, { force: true, ...RM_RETRY_OPTIONS });
     }
   });
 }
@@ -66,6 +66,6 @@ export function tryMemoryFileLock(path: string): MemoryFileLock | undefined {
 export function releaseMemoryFileLock(lock: MemoryFileLock): void {
   withMemoryFileTransaction(lock.path, () => {
     if (readText(lock.path) !== lock.contents) throw new InputError(`Hook lock ownership changed: ${lock.path}`);
-    rmSync(lock.path);
+    rmSync(lock.path, { force: true, ...RM_RETRY_OPTIONS });
   });
 }

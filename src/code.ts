@@ -13,7 +13,10 @@ import {
 import { createRequire } from 'node:module';
 import { isAbsolute, join, posix, resolve } from 'node:path';
 import type { CodeGraph as Graph, Edge, IndexProgress, Node } from '@colbymchenry/codegraph';
-import { DatabaseSync, InputError, NotFoundError, requireText, searchLimit } from './common.js';
+import {
+  DatabaseSync, InputError, NotFoundError, RM_RETRY_OPTIONS,
+  requireText, searchLimit, stripBom, writeTextAtomic,
+} from './common.js';
 
 const require = createRequire(import.meta.url);
 const writes = new Map<string, Promise<unknown>>();
@@ -67,8 +70,11 @@ function isProcessAlive(pid: number): boolean {
 function readJsonFile<T>(filePath: string): T | null {
   if (!existsSync(filePath)) return null;
   try {
-    return JSON.parse(readFileSync(filePath, 'utf8')) as T;
-  } catch {
+    return JSON.parse(stripBom(readFileSync(filePath, 'utf8'))) as T;
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      console.warn(`[evolve:code] Ignoring corrupt state JSON (${filePath}): ${error.message}`);
+    }
     return null;
   }
 }
@@ -551,9 +557,7 @@ export class CodeGraph {
   }
 
   private writeBuildState(record: BuildStateRecord) {
-    const dir = this.codeGraphDir();
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'evolve-build.json'), JSON.stringify(record));
+    writeTextAtomic(join(this.codeGraphDir(), 'evolve-build.json'), JSON.stringify(record));
   }
 
   private hasIncompleteMarker(): boolean {
@@ -598,11 +602,11 @@ export class CodeGraph {
     const clean = Boolean(before?.clean && after?.clean && before.head === after.head);
     const head = after?.head ?? before?.head;
     if (!head) {
-      rmSync(join(this.codeGraphDir(), 'evolve-sync.json'), { force: true });
+      rmSync(join(this.codeGraphDir(), 'evolve-sync.json'), { force: true, ...RM_RETRY_OPTIONS });
       return;
     }
     const record: SyncStateRecord = { head, clean, updatedAt: Date.now() };
-    writeFileSync(join(this.codeGraphDir(), 'evolve-sync.json'), JSON.stringify(record));
+    writeTextAtomic(join(this.codeGraphDir(), 'evolve-sync.json'), JSON.stringify(record));
   }
 
   private canSkipCleanSync(): boolean {
@@ -931,16 +935,23 @@ export class CodeGraph {
     }
 
     // 长耗时建库期间定期续期锁文件 mtime，避免外部 CodeGraph FileLock 超过 2 分钟误抢锁。
+    let heartbeatWarned = false;
+    const warnLock = (action: string, error: unknown) => {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || heartbeatWarned) return;
+      heartbeatWarned = true;
+      console.warn(`[evolve:code] Write lock ${action} failed: ${error instanceof Error ? error.message : String(error)}`);
+    };
     const heartbeat = setInterval(() => {
       const now = new Date();
       try {
         utimesSync(lockPath, now, now);
-      } catch { /* ignore */ }
+      } catch (error) { warnLock('heartbeat', error); }
       try {
         if (existsSync(sdkLockPath) && readFileSync(sdkLockPath, 'utf8').trim() === String(process.pid)) {
           utimesSync(sdkLockPath, now, now);
         }
-      } catch { /* ignore */ }
+      } catch (error) { warnLock('sdk heartbeat', error); }
     }, LOCK_HEARTBEAT_MS);
     heartbeat.unref?.();
 
@@ -958,9 +969,9 @@ export class CodeGraph {
       clearInterval(heartbeat);
       try {
         if (existsSync(lockPath) && parseLockPid(readFileSync(lockPath, 'utf8')) === process.pid) {
-          rmSync(lockPath, { force: true });
+          rmSync(lockPath, { force: true, ...RM_RETRY_OPTIONS });
         }
-      } catch { /* ignore */ }
+      } catch (error) { warnLock('cleanup', error); }
     }
   }
 

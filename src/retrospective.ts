@@ -177,8 +177,8 @@ function collectDeterministicNativeSignals(
             runIds: [run.id],
           });
         }
-      } catch {
-        // 忽略损坏的 retrospective 文件。
+      } catch (error) {
+        console.warn(`[retrospective] Ignoring corrupt retrospective file (${retroPath}): ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
@@ -244,16 +244,26 @@ export async function reviewSession(
     validateConversationMessages(messages);
     const deterministic = collectDeterministicNativeSignals(root, native);
     let llmSignals: SkillSignal[] = [];
+    const warnings: string[] = [];
     if (!options.deterministicOnly && options.model) {
       try {
         llmSignals = await extractSignals(messages, session, options.model, evidenceRuns);
-      } catch {
-        // 未配置 LLM 或抽取失败时自动降级保留确定性信号，不阻断 Agent 侧审查。
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[retrospective] LLM extraction degraded to deterministic signals (${session}): ${message}`);
+        warnings.push(`LLM extraction failed (${message}); returned deterministic signals only.`);
+        // 未配置 LLM 或抽取失败时保留确定性信号，若完全无确定性信号则显式失败。
         if (!deterministic.length) throw new InputError('Session review LLM extraction failed and no deterministic signals were found');
       }
     }
     const merged = [...new Map([...deterministic, ...llmSignals].map(signal => [signal.id, signal])).values()];
-    return { session, evidence: messages.length, runs, signals: merged };
+    return {
+      session,
+      evidence: messages.length,
+      runs,
+      signals: merged,
+      ...(warnings.length ? { llm_status: 'failed' as const, warnings } : {}),
+    };
   }
   const directory = join(root, '.workflow', 'sessions', session);
   if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) {

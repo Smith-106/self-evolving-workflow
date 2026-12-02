@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { InputError, requireText } from './common.js';
+import { InputError, RM_RETRY_OPTIONS, requireText } from './common.js';
 import {
   draftSkillAddition, draftSkillRetirement, learningDocument, learningIndex,
   type SkillAddition, type SkillRetirement,
@@ -436,15 +436,19 @@ function withReplayTrees<T>(root: string, base: string, build: (index: string) =
     const cleanup = [
       ...(newAdded ? [() => git(root, ['worktree', 'remove', '--force', newTree])] : []),
       ...(oldAdded ? [() => git(root, ['worktree', 'remove', '--force', oldTree])] : []),
-      () => rmSync(index, { force: true }),
-      () => rmdirSync(scratch),
+      () => rmSync(index, { force: true, ...RM_RETRY_OPTIONS }),
+      () => rmSync(scratch, { recursive: true, force: true, ...RM_RETRY_OPTIONS }),
     ];
     const errors: string[] = [];
     for (const remove of cleanup) {
       try { remove(); } catch (error) { errors.push(String(error)); }
     }
     if (errors.length) {
-      throw new Error([...(failure ? [String(failure)] : []), ...errors].join('\n'), { cause: failure });
+      if (failure !== undefined) {
+        console.warn(`[skill-replay] Cleanup warning after replay failure: ${errors.join('; ')}`);
+      } else {
+        throw new Error(errors.join('\n'));
+      }
     }
   }
 }

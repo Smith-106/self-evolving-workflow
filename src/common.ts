@@ -176,14 +176,45 @@ export function openDb(path: string, readOnly = false): SqliteDatabaseSync {
   }
 }
 
+const activeTransactionDepth = new WeakMap<SqliteDatabaseSync, number>();
+
 export function transaction<T>(db: SqliteDatabaseSync, run: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
+  const depth = activeTransactionDepth.get(db) ?? 0;
+  if (depth === 0) {
+    db.exec('BEGIN IMMEDIATE');
+    activeTransactionDepth.set(db, 1);
+    try {
+      const result = run();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // 保留导致事务回滚的原始错误，不被二次 ROLLBACK 异常掩盖。
+      }
+      throw error;
+    } finally {
+      activeTransactionDepth.delete(db);
+    }
+  }
+
+  const savepoint = `sp_evolve_${depth}`;
+  db.exec(`SAVEPOINT ${savepoint}`);
+  activeTransactionDepth.set(db, depth + 1);
   try {
     const result = run();
-    db.exec('COMMIT');
+    db.exec(`RELEASE SAVEPOINT ${savepoint}`);
     return result;
   } catch (error) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    } catch {
+      // 保留导致 savepoint 回滚的原始错误。
+    }
     throw error;
+  } finally {
+    activeTransactionDepth.set(db, depth);
   }
 }

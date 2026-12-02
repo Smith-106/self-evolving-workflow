@@ -56,7 +56,8 @@ function openSignalsDb(root: string, readOnly = false) {
   if (!readOnly) mkdirSync(dirname(path), { recursive: true });
   const db = openDb(path, readOnly);
   if (!readOnly) {
-    db.exec(`
+    try {
+      db.exec(`
       CREATE TABLE IF NOT EXISTS history_cursors (
         host TEXT NOT NULL,
         session TEXT NOT NULL,
@@ -89,6 +90,10 @@ function openSignalsDb(root: string, readOnly = false) {
       CREATE INDEX IF NOT EXISTS idx_history_signals_session ON history_signals (host, session, timestamp);
       CREATE INDEX IF NOT EXISTS idx_history_signals_kind ON history_signals (source_kind, signal_type, timestamp);
     `);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   }
   return db;
 }
@@ -388,6 +393,7 @@ function collectWikiAndSessionSignals(
         });
       }
       // 读取 Run 已落盘的 retrospective.json 洞察（若存在）。
+      let retroFailed = false;
       for (const run of session.runs) {
         const retroPath = resolveEvolveStorage(
           root,
@@ -417,11 +423,12 @@ function collectWikiAndSessionSignals(
               created_at: now,
             });
           }
-        } catch {
-          // 忽略损坏的 retrospective 输出。
+        } catch (error) {
+          retroFailed = true;
+          console.warn(`[history-signals] Corrupt retrospective output (${retroPath}); deferring session cursor advance: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      cursorUpdates.push([cursorKey, token]);
+      if (!retroFailed) cursorUpdates.push([cursorKey, token]);
     }
   }
 
@@ -552,9 +559,13 @@ export async function collectHistorySignals(options: {
           return result;
         };
         let advanced = false;
-        const failed = (error: unknown) => stats.failures.push({
-          host: ref.host, session: ref.session, error: error instanceof Error ? error.message : String(error),
-        });
+        let hadFailure = false;
+        const failed = (error: unknown) => {
+          hadFailure = true;
+          stats.failures.push({
+            host: ref.host, session: ref.session, error: error instanceof Error ? error.message : String(error),
+          });
+        };
         if (transcriptOffset !== undefined) {
           try {
             const { entries, lastOffset } = await read(transcriptOffset);
@@ -579,7 +590,7 @@ export async function collectHistorySignals(options: {
           } catch (error) { failed(error); }
         }
         if (advanced) stats.sessions_incremental += 1;
-        else stats.sessions_skipped += 1;
+        else if (!hadFailure) stats.sessions_skipped += 1;
       }    }
 
     if (sources.has('memory')) {

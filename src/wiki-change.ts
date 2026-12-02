@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { stringify } from 'yaml';
 import {
-  InputError, LEGACY_AGENT_MEMORY_DIR, NotFoundError, openDb,
-  requireText, resolveEvolveStorage, transaction,
+  InputError, LEGACY_AGENT_MEMORY_DIR, NotFoundError, RM_RETRY_OPTIONS, openDb,
+  renameWithRetry, requireText, resolveEvolveStorage, stripBom, transaction,
 } from './common.js';
 import { parseFrontmatter } from './upstream/frontmatter.js';
 import { unionSources } from './upstream/merge.js';
@@ -266,9 +266,9 @@ function writeChange(path: string, change: Change): void {
   try {
     writeFileSync(temporary, change.after, { encoding: 'utf8', flag: 'wx' });
     if (change.before === null) linkSync(temporary, path);
-    else renameSync(temporary, path);
+    else renameWithRetry(temporary, path);
   } finally {
-    rmSync(temporary, { force: true });
+    rmSync(temporary, { force: true, ...RM_RETRY_OPTIONS });
   }
 }
 
@@ -325,11 +325,11 @@ export function deleteWikiEntry(wiki: WikiIndexTarget, entryId: string): { delet
   const path = entryPath(wiki, entryId);
   const content = readEntry(path);
   if (content === null) return { deleted: false, id: entryId };
-  const parsed = parseFrontmatter(content.replace(/^\uFEFF/, ''));
+  const parsed = parseFrontmatter(stripBom(content));
   if (parsed.frontmatter.locked === true) {
     throw new InputError(`Wiki entry is locked: ${entryId}`);
   }
-  rmSync(path, { force: true });
+  rmSync(path, { force: true, ...RM_RETRY_OPTIONS });
   if (existsSync(join(wiki.root, 'wiki'))) {
     wiki.build();
   }

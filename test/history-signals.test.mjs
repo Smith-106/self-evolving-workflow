@@ -420,4 +420,22 @@ test('noise filter skips assistant/tool_call ERROR_PATTERN and preserves multi-s
   assert.equal(allErrors.total, 1);
 });
 
+test('collectHistorySignals does not count corrupt transcript failures as skips', async t => {
+  const f = await makeFixture(t);
+  const first = await f.runJson(['history', 'collect', '--host', 'codex', '--source', 'transcript']);
+  assert.equal(first.sessions_incremental, 1);
+  assert.equal(first.sessions_skipped, 0);
+  // Append malformed JSONL line so subsequent incremental read fails
+  await appendFile(f.codexPath, '{broken-json-line\n');
+  await assert.rejects(
+    () => f.runCli(['history', 'collect', '--host', 'codex', '--source', 'transcript']),
+    err => {
+      const second = JSON.parse(err.stdout);
+      assert.equal(second.failures.length, 1);
+      assert.equal(second.sessions_skipped, 0);
+      return true;
+    },
+  );
+});
+
 

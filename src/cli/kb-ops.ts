@@ -292,10 +292,11 @@ async function handleKbDoctor(env: KnowledgeCliEnv): Promise<void> {
       searches: traces.reduce((n, trace) => n + trace.searches.length, 0),
       read_records: traces.reduce((n, trace) => n + trace.reads.length, 0),
       feedback_records: feedback.length,
-      adopted: feedback.filter(item => ['adopted', 'helpful', 'ineffective'].includes(item.outcome)).length,
+      adopted: feedback.filter(item => ['adopted', 'helpful'].includes(item.outcome)).length,
       helpful: feedback.filter(item => item.outcome === 'helpful').length,
       ineffective: feedback.filter(item => item.outcome === 'ineffective').length,
       conflict: feedback.filter(item => item.outcome === 'conflict').length,
+      not_applicable: feedback.filter(item => item.outcome === 'not_applicable').length,
     },
     history_index_present: existsSync(evolvePath(root, 'history-signals.db')),
     storage: migrateKnowledgeStorage(root),
@@ -590,8 +591,14 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     const result = await drainMemoryHookJobs(root, async job => {
       const memory = new MemoryStore(job.db ?? defaultMemoryDbPath(root), { namespace: job.namespace });
       try {
-        const signals = await collectHistorySignals({ root, hosts: [job.host], session: job.session, sources: ['transcript'] });
-        if (signals.failures.length) throw new InputError(JSON.stringify(signals.failures));
+        try {
+          const signals = await collectHistorySignals({ root, hosts: [job.host], session: job.session, sources: ['transcript'] });
+          if (signals.failures.length) {
+            console.warn(`[hook-worker] Transcript signal collection partial failures for ${job.session}: ${JSON.stringify(signals.failures)}`);
+          }
+        } catch (signalError) {
+          console.warn(`[hook-worker] Transcript signal collection skipped for ${job.session}: ${signalError instanceof Error ? signalError.message : String(signalError)}`);
+        }
         return await handleMemoryHook(job.host, job.event, { root, memory, model: modelClient });
       } finally { memory.close(); }
     });
@@ -604,11 +611,9 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     const hosts = parseMemoryHosts(requireText(values.host, 'host'));
     if (hosts.length !== 1) throw new InputError('Choose one host for the hook');
     const result = handleSessionStartHook(hosts[0], hookInput, { root });
-    if (Object.keys(result).length) {
-      const settings = memoryModelSettings(root);
-      const closeouts = Boolean(settings.baseUrl && settings.model && hasPendingNativeCloseouts(root));
-      if (hasPendingMemoryHookJobs(root) || closeouts) await startMemoryHookWorker(root, closeouts);
-    }
+    const settings = memoryModelSettings(root);
+    const closeouts = Boolean(settings.baseUrl && settings.model && hasPendingNativeCloseouts(root));
+    if (hasPendingMemoryHookJobs(root) || closeouts) await startMemoryHookWorker(root, closeouts);
     print(result);
     return true;
   }

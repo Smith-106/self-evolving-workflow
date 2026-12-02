@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { evolvePath, InputError, openDb } from './common.js';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { evolvePath, InputError, openDb, stripBom, writeJsonAtomic } from './common.js';
 import { memoryModelSettings, type MemoryHost } from './memory-config.js';
 import { withMemoryFileTransaction } from './memory-file-lock.js';
 import { readMemoryHookJobs } from './memory-hook-jobs.js';
@@ -62,27 +62,19 @@ function loadStore(root: string): ReminderStoreFile {
   const path = remindersPath(root);
   if (!existsSync(path)) return { schema_version: 'evolve-reminders/1.0', items: [] };
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) as Partial<ReminderStoreFile>;
+    const parsed = JSON.parse(stripBom(readFileSync(path, 'utf8'))) as Partial<ReminderStoreFile>;
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
       throw new InputError(`Invalid reminders file: ${path}`);
     }
     return { schema_version: 'evolve-reminders/1.0', items: parsed.items };
   } catch (error) {
-    if (error instanceof InputError) throw error;
-    throw new InputError(`Invalid JSON in ${path}`);
+    console.warn(`[memory-reminders] Resetting unreadable reminders file (${path}): ${error instanceof Error ? error.message : String(error)}`);
+    return { schema_version: 'evolve-reminders/1.0', items: [] };
   }
 }
 
 function saveStore(root: string, store: ReminderStoreFile): void {
-  const path = remindersPath(root);
-  mkdirSync(dirname(path), { recursive: true });
-  const temporary = join(dirname(path), `.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(temporary, JSON.stringify(store, null, 2) + '\n', { flag: 'wx' });
-    renameSync(temporary, path);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
+  writeJsonAtomic(remindersPath(root), store);
 }
 
 function summarize(text: string): string {
@@ -110,6 +102,7 @@ export function recordConversationSignals(
   const created: MemoryReminder[] = [];
   const now = new Date().toISOString();
 
+  const projectFlag = `--project ${JSON.stringify(nativeCloseoutProject(root))}`;
   if (corrections.length > 0 || errorCount >= 2 || (errors.length > 0 && messages.length >= 2)) {
     const signals = [
       ...(corrections.length > 0 ? ['user_correction'] : []),
@@ -126,7 +119,7 @@ export function recordConversationSignals(
       summary: summarize(anchor),
       signals,
       evidence_ids: evidence.map(item => item.id),
-      recommended_command: `evolve kb harvest conversation ${session} --host ${host} --project <project-id>`,
+      recommended_command: `evolve kb harvest conversation ${session} --host ${host} ${projectFlag}`,
       created_at: now,
     });
   }
@@ -142,7 +135,7 @@ export function recordConversationSignals(
       summary: summarize(evidence[0].content),
       signals: ['reusable_finding'],
       evidence_ids: evidence.map(item => item.id),
-      recommended_command: `evolve kb harvest conversation ${session} --host ${host} --project <project-id>`,
+      recommended_command: `evolve kb harvest conversation ${session} --host ${host} ${projectFlag}`,
       created_at: now,
     });
   }
@@ -263,10 +256,12 @@ export function buildSessionStartNotice(root: string, host: MemoryHost, currentS
   const closeoutReminders = reminders.filter(item => item.kind === 'closeout_candidate').slice(-3);
 
   if (unharvested.length > 0) {
+    const first = unharvested[0];
     const summary = unharvested.slice(0, 3).map(item =>
       item.has_evolve_signals ? `${item.id} (${item.evolve_signals.join(', ')})` : item.id,
     ).join('; ');
-    lines.push(`- Pending Evolve session closeout (${unharvested.length}): ${summary}. Defer \`evolve kb harvest session <id> --project <project-id>\`${unharvested.some(s => s.has_evolve_signals) ? ' and `evolve session review <id>` (`workflow-evolve`)' : ''} until explicit closeout or after task completion (never mid-task).`);
+    const flagged = unharvested.find(s => s.has_evolve_signals);
+    lines.push(`- Pending Evolve session closeout (${unharvested.length}): ${summary}. Defer \`${first.closeout_command}\`${flagged ? ` and \`${flagged.review_command}\` (\`workflow-evolve\`)` : ''} until explicit closeout or after task completion (never mid-task).`);
   }
   if (evolveReminders.length > 0) {
     lines.push(`- Self-evolution signals (${evolveReminders.length}): ${evolveReminders.map(item => `[${item.session_id}] ${item.summary}`).join(' | ')}. Consider invoking \`/workflow-evolve\` explicitly at closeout if a Skill defect is confirmed.`);

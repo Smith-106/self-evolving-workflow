@@ -449,14 +449,20 @@ export class MemoryStore {
     }));
   }
 
+  private warnUsageFailure(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/readonly|EROFS|EACCES/i.test(message)) return;
+    console.warn(`[evolve:memory] Usage tracking write failed: ${message}`);
+  }
+
   private withUsageWriter(run: (db: DatabaseSync) => void): void {
     if (this.filePath === ':memory:') {
       if (this.readOnly || !this.db) return;
-      try { run(this.db); } catch { /* 忽略只读或并发写失败 */ }
+      try { run(this.db); } catch (error) { this.warnUsageFailure(error); }
       return;
     }
     if (!this.readOnly && this.db) {
-      try { run(this.db); } catch { /* 忽略并发写失败 */ }
+      try { run(this.db); } catch (error) { this.warnUsageFailure(error); }
       return;
     }
     if (!existsSync(this.filePath)) return;
@@ -465,8 +471,9 @@ export class MemoryStore {
       writer = openDb(this.filePath);
       ensureUsageSchema(writer);
       transaction(writer, () => run(writer!));
-    } catch {
-      // 只读目录或锁冲突时静默降级，不阻塞检索主流程。
+    } catch (error) {
+      // 只读目录或锁冲突时降级保留检索可用性，其余异常打印告警。
+      this.warnUsageFailure(error);
     } finally {
       writer?.close();
     }
@@ -505,16 +512,19 @@ export class MemoryStore {
 
   recordFeedback(id: string, outcome: KnowledgeOutcome, now = new Date().toISOString()): void {
     if (!id) return;
-    const column = outcome === 'adopted' || outcome === 'helpful'
-      ? 'helpful_count'
-      : outcome === 'conflict'
-        ? 'conflict_count'
-        : 'ineffective_count';
     this.withUsageWriter(db => {
       const key = this.ensureUsageRow(db, id, now);
-      if (key !== undefined) {
-        db.prepare(`UPDATE memory_usage SET ${column} = ${column} + 1, last_feedback_at = ? WHERE memory_key = ?`).run(now, key);
+      if (key === undefined) return;
+      if (outcome === 'not_applicable') {
+        db.prepare('UPDATE memory_usage SET last_feedback_at = ? WHERE memory_key = ?').run(now, key);
+        return;
       }
+      const column = outcome === 'adopted' || outcome === 'helpful'
+        ? 'helpful_count'
+        : outcome === 'conflict'
+          ? 'conflict_count'
+          : 'ineffective_count';
+      db.prepare(`UPDATE memory_usage SET ${column} = ${column} + 1, last_feedback_at = ? WHERE memory_key = ?`).run(now, key);
     });
   }
 
