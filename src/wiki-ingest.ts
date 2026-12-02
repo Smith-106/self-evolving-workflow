@@ -1,8 +1,7 @@
 // Adapts TencentDB Agent Memory's Wiki ingest-v2 pipeline (MIT).
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
-import { InputError, requireText } from './common.js';
+import { InputError, requireText, RM_RETRY_OPTIONS, stripBom, writeTextAtomic } from './common.js';
 import { chunkText } from './upstream/chunker.js';
 import { normalizeWikiPath, parseFileBlocks } from './upstream/file-protocol.js';
 import { buildPage, parseFrontmatter, readSources } from './upstream/frontmatter.js';
@@ -23,7 +22,11 @@ export async function ingestWiki(wiki: WikiIndexTarget, source: string, options:
   if (!['.md', '.markdown', '.txt'].includes(extname(sourceName).toLowerCase())) {
     throw new InputError('Wiki ingest supports Markdown and plain text sources');
   }
-  const sourceText = requireText(readFileSync(source, 'utf8'), 'source text');
+  const sourceInfo = lstatSync(source, { throwIfNoEntry: false });
+  if (!sourceInfo || sourceInfo.isSymbolicLink() || !sourceInfo.isFile()) {
+    throw new InputError('Wiki ingest source must be a regular non-symlink file');
+  }
+  const sourceText = requireText(stripBom(readFileSync(source, 'utf8')), 'source text');
   mkdirSync(wiki.root, { recursive: true });
   const root = realpathSync(wiki.root);
   if (inProgress.has(root)) throw new Error('Wiki ingest is already running for this directory');
@@ -72,7 +75,11 @@ export async function ingestWiki(wiki: WikiIndexTarget, source: string, options:
           continue;
         }
         const full = checkedPath(root, path);
-        const candidate = buildPage({ ...page.frontmatter, sources: unionSources(readSources(file.content), [sourceName]) }, page.body);
+        const sanitizedFm: typeof page.frontmatter = { ...page.frontmatter };
+        Reflect.deleteProperty(sanitizedFm, 'locked');
+        Reflect.deleteProperty(sanitizedFm, 'status');
+        Reflect.deleteProperty(sanitizedFm, 'mode');
+        const candidate = buildPage({ ...sanitizedFm, sources: unionSources(readSources(file.content), [sourceName]) }, page.body);
         if (!original.has(path)) original.set(path, readIfPresent(full));
         const previous = staged.get(path) ?? original.get(path)!;
         const decision = await mergePage(previous, candidate, options.llm);
@@ -86,18 +93,33 @@ export async function ingestWiki(wiki: WikiIndexTarget, source: string, options:
         throw new Error(`Wiki page changed during ingestion: ${path}`);
       }
     }
-    for (const [path, content] of staged) {
-      const full = checkedPath(root, path);
-      mkdirSync(dirname(full), { recursive: true });
-      const temp = join(dirname(full), `.${randomUUID()}.tmp`);
-      try {
-        writeFileSync(temp, content, { encoding: 'utf8', flag: 'wx' });
-        renameSync(temp, full);
-      } finally {
-        rmSync(temp, { force: true });
+    const writtenPaths: string[] = [];
+    let buildResult: ReturnType<WikiIndexTarget['build']>;
+    try {
+      for (const [path, content] of staged) {
+        const full = checkedPath(root, path);
+        writeTextAtomic(full, content);
+        writtenPaths.push(path);
       }
+      buildResult = wiki.build();
+    } catch (error) {
+      for (const path of writtenPaths.reverse()) {
+        const full = checkedPath(root, path);
+        const prev = original.get(path);
+        try {
+          if (prev === null || prev === undefined) {
+            rmSync(full, { force: true, ...RM_RETRY_OPTIONS });
+          } else {
+            writeTextAtomic(full, prev);
+          }
+        } catch (rollbackError) {
+          console.warn(
+            `Wiki ingest rollback failed for ${path}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+          );
+        }
+      }
+      throw error;
     }
-    const buildResult = wiki.build();
     const proposedChanges: Array<ReturnType<typeof proposeWikiChange>> = [];
     if (options.propose) {
       for (const [path, content] of staged) {

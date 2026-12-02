@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { evolvePath, InputError } from '../common.js';
 import { agentIdentifier, type WorktreeInfo, type WorktreeSpec } from './types.js';
 
@@ -54,12 +54,32 @@ function samePath(a: string, b: string): boolean {
     : left === right;
 }
 
-function validateBranchName(branch: string): string {
-  const trimmed = branch.trim();
-  if (!trimmed || trimmed.startsWith('-') || trimmed.includes('..') || /[\s~^:?*[\\]/.test(trimmed)) {
-    throw new InputError(`Invalid Git branch name: ${branch}`);
+function validateGitRef(ref: string, label: string): string {
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith('-') || trimmed.includes('..') || /[\s\0~^:?*[\\]/.test(trimmed)) {
+    throw new InputError(`Invalid Git ${label}: ${ref}`);
   }
   return trimmed;
+}
+
+function validateBranchName(branch: string): string {
+  return validateGitRef(branch, 'branch name');
+}
+
+function resolveWorktreeRoot(repoRoot: string, requestedRoot?: string): string {
+  const rootDir = resolve(repoRoot, requestedRoot ?? evolvePath(repoRoot, 'worktrees'));
+  if (requestedRoot !== undefined && !isAbsolute(requestedRoot)) {
+    const rel = relative(repoRoot, rootDir);
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new InputError(`Relative worktree rootDir escapes repository root: ${requestedRoot}`);
+    }
+  }
+  const info = lstatSync(rootDir, { throwIfNoEntry: false });
+  if (info?.isSymbolicLink()) {
+    throw new InputError(`Worktree rootDir cannot be a symbolic link: ${rootDir}`);
+  }
+  mkdirSync(rootDir, { recursive: true });
+  return normalizePath(rootDir);
 }
 
 export class WorktreeManager {
@@ -71,15 +91,17 @@ export class WorktreeManager {
     const repoRoot = this.resolveRepoRoot(cwd);
     const id = spec.name ? agentIdentifier(spec.name, 'worktree name') : `wt-${randomUUID().slice(0, 8)}`;
     const branch = validateBranchName(spec.branch ?? `evolve-agent/${id}`);
-    const rootDir = resolve(repoRoot, spec.rootDir ?? evolvePath(repoRoot, 'worktrees'));
-    mkdirSync(rootDir, { recursive: true });
+    const rootDir = resolveWorktreeRoot(repoRoot, spec.rootDir);
     const targetPath = resolve(rootDir, id);
+    if (dirname(targetPath) !== rootDir) {
+      throw new InputError(`Invalid worktree target directory: ${targetPath}`);
+    }
 
     if (existsSync(targetPath)) {
       throw new InputError(`Worktree directory already exists: ${targetPath}`);
     }
 
-    const baseRef = spec.baseRef?.trim() || 'HEAD';
+    const baseRef = spec.baseRef !== undefined ? validateGitRef(spec.baseRef, 'baseRef') : 'HEAD';
     const branchExists = spawnSync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
       cwd: repoRoot,
       windowsHide: true,
@@ -96,6 +118,9 @@ export class WorktreeManager {
     }
 
     if (spec.setupCommand?.trim()) {
+      if (/[\r\n\0]/.test(spec.setupCommand)) {
+        throw new InputError('Worktree setup command cannot contain newlines or NUL bytes');
+      }
       const setup = spawnSync(spec.setupCommand, {
         cwd: targetPath,
         shell: true,

@@ -78,6 +78,9 @@ function stringList(value: unknown, field: string): string[] {
 }
 
 export function resolveSkillEntry(root: string, skillId: string): string {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(skillId) || skillId.includes('..')) {
+    throw new InputError('Invalid Skill ID: ' + skillId);
+  }
   const candidates = [skillId];
   if (!skillId.startsWith('ew-')) candidates.push(`ew-${skillId}`);
   for (const candidate of candidates) {

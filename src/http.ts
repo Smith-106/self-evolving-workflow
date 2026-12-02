@@ -4,16 +4,42 @@ import { context as buildContext, parseScope, search, type SearchSources } from 
 import { isRepositoryId, isWikiCategory } from './wiki-entry.js';
 import { KnowledgeReads } from './knowledge-reads.js';
 
+function isLoopbackHost(value: string | undefined): boolean {
+  if (!value) return true;
+  return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(value.trim());
+}
+
+function isAllowedOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1' || url.hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 /** GET /search or /context with q, scope, limit and optional Wiki/Memory filters. */
 export function createSearchServer(sources: SearchSources) {
   const server = createServer(async (request, response) => {
     response.setHeader('Content-Type', 'application/json; charset=utf-8');
     response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
     const send = (status: number, payload: unknown) => {
       response.writeHead(status);
       response.end(JSON.stringify(payload));
     };
     try {
+      if (!isLoopbackHost(request.headers.host)) {
+        return send(403, { error: 'Forbidden host header' });
+      }
+      const fetchSite = request.headers['sec-fetch-site'];
+      if (fetchSite === 'cross-site') {
+        return send(403, { error: 'Cross-site request rejected' });
+      }
+      const origin = typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+      if (origin && !isAllowedOrigin(origin)) {
+        return send(403, { error: 'Cross-origin request rejected' });
+      }
       const url = new URL(request.url ?? '/', 'http://localhost');
       if (url.pathname !== '/search' && url.pathname !== '/context') return send(404, { error: 'Route not found' });
       if (request.method !== 'GET') {

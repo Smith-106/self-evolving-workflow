@@ -31,6 +31,22 @@ export interface PreparedTurnExecution {
   cleanup?: () => void;
 }
 
+export function validateExternalSessionId(id: string): string {
+  const trimmed = id.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(trimmed)) {
+    throw new InputError(`Invalid external CLI session ID: ${id}`);
+  }
+  return trimmed;
+}
+
+export function validateCliModelName(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed || trimmed.startsWith('-') || /[\s\0]/.test(trimmed)) {
+    throw new InputError(`Invalid model identifier: ${model}`);
+  }
+  return trimmed;
+}
+
 export abstract class BaseCliSession implements AgentSession {
   readonly id: string;
   readonly provider: string;
@@ -47,7 +63,9 @@ export abstract class BaseCliSession implements AgentSession {
     this.id = config.sessionId;
     this.provider = provider;
     this.config = config;
-    this._externalSessionId = config.resumeExternalSessionId;
+    this._externalSessionId = config.resumeExternalSessionId
+      ? validateExternalSessionId(config.resumeExternalSessionId)
+      : undefined;
   }
 
   get externalSessionId(): string | undefined {
@@ -74,7 +92,8 @@ export abstract class BaseCliSession implements AgentSession {
   }
 
   protected effectiveModel(options: AgentTurnOptions): string | undefined {
-    return options.model ?? this.config.model;
+    const raw = options.model ?? this.config.model;
+    return raw === undefined ? undefined : validateCliModelName(raw);
   }
 
   protected abstract prepareTurn(options: AgentTurnOptions): PreparedTurnExecution;
@@ -94,7 +113,8 @@ export abstract class BaseCliSession implements AgentSession {
       turnId,
       emit: event => this.emit(event, options.onEvent, events),
       setExternalSessionId: id => {
-        if (id) this._externalSessionId = id;
+        if (!id) return;
+        this._externalSessionId = validateExternalSessionId(id);
       },
       setLastAssistantText: text => {
         lastAssistantText = text;
@@ -110,22 +130,24 @@ export abstract class BaseCliSession implements AgentSession {
       timestamp: nowIso(),
     }, options.onEvent, events);
 
-    const prepared = this.prepareTurn({ ...options, prompt });
+    let prepared: PreparedTurnExecution | undefined;
     try {
-      const resolved = resolveCliCommand(prepared.executable, prepared.args, {
-        envVar: prepared.envVar,
+      const current = this.prepareTurn({ ...options, prompt });
+      prepared = current;
+      const resolved = resolveCliCommand(current.executable, current.args, {
+        envVar: current.envVar,
         env: this.config.env ? { ...process.env, ...this.config.env } : process.env,
       });
 
       const execResult = await spawnStreamingCommand(resolved, {
         cwd: this.config.effectiveCwd,
-        stdin: prepared.stdin,
+        stdin: current.stdin,
         env: this.config.env,
         signal: controller.signal,
         timeoutMs: options.timeoutMs ?? this.config.timeoutMs,
         inheritStderr: this.config.inheritStderr,
-        onStdoutLine: prepared.onStdoutLine
-          ? line => prepared.onStdoutLine!(line, ctx)
+        onStdoutLine: current.onStdoutLine
+          ? line => current.onStdoutLine!(line, ctx)
           : line => {
             if (line) {
               this.emit({
@@ -139,8 +161,8 @@ export abstract class BaseCliSession implements AgentSession {
           },
       });
 
-      const output = prepared.resolveOutput
-        ? prepared.resolveOutput(execResult.stdout, ctx)
+      const output = current.resolveOutput
+        ? current.resolveOutput(execResult.stdout, ctx)
         : (lastAssistantText ?? execResult.stdout);
 
       const status: AgentTurnResult['status'] = execResult.interrupted
@@ -206,7 +228,7 @@ export abstract class BaseCliSession implements AgentSession {
       throw error;
     } finally {
       this.activeAbort = undefined;
-      if (prepared.cleanup) prepared.cleanup();
+      if (prepared?.cleanup) prepared.cleanup();
     }
   }
 

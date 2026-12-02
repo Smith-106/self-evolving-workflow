@@ -8,7 +8,7 @@ import {
   type ProviderCapabilities,
   type WorktreeInfo,
 } from '../types.js';
-import { BaseCliSession, type PreparedTurnExecution, type TurnExecutionContext } from './base-cli-session.js';
+import { BaseCliSession, validateExternalSessionId, type PreparedTurnExecution, type TurnExecutionContext } from './base-cli-session.js';
 
 function parseClaudeStreamLine(line: string, ctx: TurnExecutionContext): void {
   const trimmed = line.trim();
@@ -97,7 +97,7 @@ export class ClaudeAgentSession extends BaseCliSession {
       args.push('--model', model);
     }
     if (this._externalSessionId) {
-      args.push('--resume', this._externalSessionId);
+      args.push('--resume', validateExternalSessionId(this._externalSessionId));
     }
 
     return {

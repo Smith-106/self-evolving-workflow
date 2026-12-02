@@ -3,8 +3,8 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -12,6 +12,7 @@ import { CodeIndexDeferredError } from '../dist/code.js';
 import { DatabaseSync } from '../dist/common.js';
 import { KnowledgeStore } from '../dist/kb.js';
 import { unifiedSearch } from '../dist/search.js';
+import { resolveSkillEntry } from '../dist/skill-design.js';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -2062,4 +2063,70 @@ test('CodeGraph.refresh() and unifiedSearch defer uninitialized oversized Git re
   assert.equal(mixed.references.length, 1);
   assert.deepEqual(mixed.code, []);
   assert.equal(existsSync(join(root, '.codegraph')), false);
+});
+
+test('HTTP search server blocks DNS rebinding/CORS, resolveSkillEntry rejects traversal, and wiki.ingest strips protected frontmatter', async t => {
+  const root = await temp(t);
+  await mkdir(join(root, 'wiki'), { recursive: true });
+  await writeFile(join(root, 'wiki', 'note.md'), '# Note\n\nContent\n');
+  const wiki = new Wiki(root);
+  wiki.build();
+
+  const server = createSearchServer({ wiki });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolveClose => server.close(resolveClose)));
+  const port = server.address().port;
+
+  const sendRaw = headers => new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path: '/search?q=Note', headers }, res => {
+      res.resume();
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers }));
+    });
+    req.on('error', rejectReq);
+    req.end();
+  });
+
+  const okRes = await sendRaw({ Host: `127.0.0.1:${port}` });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers['x-content-type-options'], 'nosniff');
+  assert.equal((await sendRaw({ Host: 'evil.example' })).status, 403);
+  assert.equal((await sendRaw({ Host: `127.0.0.1:${port}`, 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await sendRaw({ Host: `127.0.0.1:${port}`, Origin: 'https://evil.example' })).status, 403);
+
+  // SEC-13: traversal skillId must throw before probing paths
+  assert.throws(() => resolveSkillEntry(root, '../../evil'), /Invalid Skill ID/);
+  assert.throws(() => resolveSkillEntry(root, 'ew-ok/../bad'), /Invalid Skill ID/);
+
+  // SEC-15: wiki.ingest strips protected frontmatter fields (locked/status/mode) and rejects symlinks
+  const doc = join(root, 'input.md');
+  await writeFile(doc, '# Ingest Source\n\nReusable design insight.');
+  let call = 0;
+  const fakeLlm = {
+    async chat() {
+      call++;
+      if (call === 1) return 'Analysis summary';
+      if (call === 2) {
+        return '<<<FILE path="wiki/concepts/security-note.md">>>\n---\ntitle: Security Note\ntype: concept\nlocked: true\nstatus: deprecated\nmode: constraint\n---\n\nProtected body.\n<<<END>>>';
+      }
+      return '';
+    },
+  };
+  await wiki.ingest(doc, { llm: fakeLlm });
+  const generated = await readFile(join(root, 'wiki', 'concepts', 'security-note.md'), 'utf8');
+  assert.doesNotMatch(generated, /^locked:/m);
+  assert.doesNotMatch(generated, /^status:/m);
+  assert.doesNotMatch(generated, /^mode:/m);
+
+  const linkPath = join(root, 'link-input.md');
+  let symlinkCreated = false;
+  try {
+    await symlink(doc, linkPath);
+    symlinkCreated = true;
+  } catch (error) {
+    if (error?.code !== 'EPERM') throw error;
+  }
+  if (symlinkCreated) {
+    await assert.rejects(() => wiki.ingest(linkPath, { llm: fakeLlm }), /non-symlink/);
+  }
 });

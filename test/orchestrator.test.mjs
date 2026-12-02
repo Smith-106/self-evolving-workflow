@@ -7,9 +7,14 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   AgentManager,
+  AgentSessionStore,
   ProviderRegistry,
   WorktreeManager,
+  resolveCliCommand,
+  spawnStreamingCommand,
 } from 'self-evolving-workflow/orchestrator';
+import { CodexAgentSession } from '../dist/orchestrator/providers/codex.js';
+import { ClaudeAgentSession } from '../dist/orchestrator/providers/claude.js';
 
 const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
 
@@ -281,6 +286,116 @@ test('evolve agent CLI manages providers, persistent sessions, worktrees, and st
     assert.ok(streamLines.some(event => event.type === 'turn_started'));
     assert.ok(streamLines.some(event => event.type === 'turn_completed' && event.status === 'completed'));
   } finally {
+    repo.cleanup();
+  }
+});
+
+test('Orchestrator hardens CLI shims, UTF-8/EPIPE streaming, resume flags, worktrees, session close, and store read-only mode', async () => {
+  const repo = createGitRepo('orch-hardening-');
+  const prevAgy = process.env.AGY_EXECUTABLE;
+  try {
+    // 1. EPIPE on exited child stdin & UTF-8 multi-byte split across chunks
+    const fastExit = join(repo.root, 'fast-exit.mjs');
+    writeFileSync(fastExit, 'process.stdout.write(Buffer.from("你好世界".slice(0, 4))); process.exit(0);\n');
+    const resolvedFast = resolveCliCommand(fastExit, []);
+    const resFast = await spawnStreamingCommand(resolvedFast, {
+      cwd: repo.root,
+      stdin: 'x'.repeat(256 * 1024),
+    });
+    assert.equal(resFast.exitCode, 0);
+
+    const splitUtf8 = join(repo.root, 'split-utf8.mjs');
+    writeFileSync(splitUtf8, [
+      'const buf = Buffer.from("中文多字节SplitTest", "utf8");',
+      'process.stdout.write(buf.subarray(0, 4));',
+      'setTimeout(() => { process.stdout.write(buf.subarray(4)); process.exit(0); }, 20);',
+    ].join('\n'));
+    const resUtf8 = await spawnStreamingCommand(resolveCliCommand(splitUtf8, []), { cwd: repo.root });
+    assert.equal(resUtf8.stdout, '中文多字节SplitTest');
+
+    // 2. Win32 .cmd npm %dp0% resolution & cmd.exe metachar rejection
+    if (process.platform === 'win32') {
+      const targetJs = join(repo.root, 'npm-bin.js');
+      writeFileSync(targetJs, 'console.log("ok");\n');
+      const npmShim = join(repo.root, 'npm-shim.cmd');
+      writeFileSync(npmShim, '@"%_prog%" "%dp0%\\npm-bin.js" %*\r\n');
+      const resolvedShim = resolveCliCommand(npmShim, ['--model', 'm1']);
+      assert.equal(resolvedShim.shell, false);
+      assert.equal(resolvedShim.args[0], targetJs);
+
+      const batchOnly = join(repo.root, 'raw-batch.cmd');
+      writeFileSync(batchOnly, '@echo off\r\necho %*\r\n');
+      assert.throws(() => resolveCliCommand(batchOnly, ['bad%OS%arg']), /Unsafe character/);
+      assert.throws(() => resolveCliCommand(batchOnly, ['bad"quote']), /Unsafe character/);
+      const safeBatch = resolveCliCommand(batchOnly, ['--flag', 'ok']);
+      assert.equal(safeBatch.shell, true);
+    }
+
+    // 3. Provider resume ID & model flag injection + prepareTurn cleanup recovery
+    assert.throws(() => new CodexAgentSession({
+      provider: 'codex',
+      sessionId: 's1',
+      cwd: repo.root,
+      effectiveCwd: repo.root,
+      mode: 'analysis',
+      resumeExternalSessionId: '--dangerously-bypass',
+    }), /Invalid external CLI session ID/);
+    assert.throws(() => new ClaudeAgentSession({
+      provider: 'claude',
+      sessionId: 's2',
+      cwd: repo.root,
+      effectiveCwd: repo.root,
+      mode: 'analysis',
+      resumeExternalSessionId: 'bad id with spaces',
+    }), /Invalid external CLI session ID/);
+
+    const echoAgent = join(repo.root, 'echo-agent.mjs');
+    writeFileSync(echoAgent, 'console.log("ok");\n');
+    const badModelSession = new CodexAgentSession({
+      provider: 'codex',
+      sessionId: 's3',
+      cwd: repo.root,
+      effectiveCwd: repo.root,
+      mode: 'analysis',
+    });
+    await assert.rejects(() => badModelSession.startTurn({ prompt: 'hi', model: '--config=x' }), /Invalid model/);
+    // Must not wedge activeAbort after synchronous prepareTurn failure:
+    await assert.rejects(() => badModelSession.startTurn({ prompt: 'hi', model: '--still-bad' }), /Invalid model/);
+
+    // 4. Worktree ref & rootDir escape rejection
+    const wt = new WorktreeManager();
+    assert.throws(() => wt.create(repo.root, { name: 'bad-ref', baseRef: '--upload-pack=evil' }), /Invalid Git baseRef/);
+    assert.throws(() => wt.create(repo.root, { name: 'bad-dir', rootDir: '../escaped' }), /escapes repository root/);
+
+    // 5. closeSession interrupts in-flight turn immediately without deadlocking
+    const hangAgent = join(repo.root, 'hang-agent.mjs');
+    writeFileSync(hangAgent, 'setTimeout(() => console.log("late"), 10000);\n');
+    process.env.AGY_EXECUTABLE = hangAgent;
+    const manager = new AgentManager({ root: repo.root });
+    try {
+      const s = await manager.createSession({ sessionId: 'hang-close', provider: 'agy', cwd: repo.root, mode: 'analysis', persistent: false });
+      const turnPromise = manager.runTurn(s.id, { prompt: 'hang' });
+      await new Promise(r => setTimeout(r, 80));
+      const t0 = Date.now();
+      const closed = await manager.closeSession(s.id);
+      assert.equal(closed.closed, true);
+      assert.ok(Date.now() - t0 < 4000, 'closeSession must interrupt rather than wait 10s');
+      const turn = await turnPromise;
+      assert.equal(turn.status, 'interrupted');
+    } finally {
+      await manager.close();
+    }
+
+    // 6. AgentSessionStore read-only queries do not create an empty database file
+    const missingDb = join(repo.root, 'never-created', 'orchestrator.db');
+    const store = new AgentSessionStore(missingDb, { isFilePath: true });
+    assert.equal(store.get('none'), undefined);
+    assert.deepEqual(store.list(), []);
+    assert.equal(existsSync(missingDb), false);
+    store.close();
+  } finally {
+    if (prevAgy === undefined) delete process.env.AGY_EXECUTABLE;
+    else process.env.AGY_EXECUTABLE = prevAgy;
     repo.cleanup();
   }
 });

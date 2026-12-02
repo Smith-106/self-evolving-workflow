@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { EVOLVE_DIR, InputError, LEGACY_AGENT_MEMORY_DIR, resolveEvolveStorage } from './common.js';
+import {
+  EVOLVE_DIR, InputError, LEGACY_AGENT_MEMORY_DIR, RM_RETRY_OPTIONS,
+  renameWithRetry, resolveEvolveStorage, stripBom,
+} from './common.js';
 
 const hosts = {
   codex: { label: 'Codex', file: ['.codex', 'hooks.json'] },
@@ -32,7 +35,7 @@ function readJson(path: string): JsonFile {
   if (previous === undefined) return { path, content: {} };
   let content: JsonObject | undefined;
   try {
-    content = object(JSON.parse(previous.replace(/^\uFEFF/, '')));
+    content = object(JSON.parse(stripBom(previous)));
   } catch {
     throw new InputError(`Invalid JSON in ${path}`);
   }
@@ -42,16 +45,20 @@ function readJson(path: string): JsonFile {
 
 function replaceJson({ path, previous, content }: JsonFile) {
   const result = JSON.stringify(content, null, 2) + '\n';
+  const hasSecret = typeof content.apiKey === 'string' && content.apiKey.trim().length > 0;
   mkdirSync(dirname(path), { recursive: true });
   const temporary = join(dirname(path), `.${randomUUID()}.tmp`);
   try {
-    writeFileSync(temporary, result, { flag: 'wx' });
+    writeFileSync(temporary, result, { encoding: 'utf8', flag: 'wx', ...(hasSecret ? { mode: 0o600 } : {}) });
     if ((existsSync(path) ? readFileSync(path, 'utf8') : undefined) !== previous) {
       throw new InputError(`Configuration changed while saving ${path}`);
     }
-    renameSync(temporary, path);
+    renameWithRetry(temporary, path);
+    if (hasSecret && process.platform !== 'win32') {
+      chmodSync(path, 0o600);
+    }
   } finally {
-    rmSync(temporary, { force: true });
+    rmSync(temporary, { force: true, ...RM_RETRY_OPTIONS });
   }
 }
 
@@ -265,11 +272,28 @@ function envNumber(name: string, key: NumericSettingKey): number | undefined {
   return checkNumberRule(Number(trimmed), key, name);
 }
 
+const warnedInsecureHttpUrls = new Set<string>();
+
+function warnIfRemoteInsecureHttp(urlText: string): void {
+  try {
+    const url = new URL(urlText);
+    const host = url.hostname.toLowerCase();
+    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (url.protocol === 'http:' && !isLoopback && !warnedInsecureHttpUrls.has(url.origin)) {
+      warnedInsecureHttpUrls.add(url.origin);
+      console.warn(`[memory-config] Plaintext http:// endpoint configured for non-loopback host (${url.origin}); prefer https:// outside trusted LANs.`);
+    }
+  } catch {
+    // validateBaseUrl 负责拦截非法 URL。
+  }
+}
+
 function validateBaseUrl(value: string): string {
   const trimmed = value.trim();
   if (!trimmed || !URL.canParse(trimmed) || !['http:', 'https:'].includes(new URL(trimmed).protocol)) {
     throw new InputError('Base URL must start with http:// or https://');
   }
+  warnIfRemoteInsecureHttp(trimmed);
   return trimmed;
 }
 
@@ -310,18 +334,23 @@ export function memoryModelSettings(root: string) {
   const proj = readFileSettings(projectFile);
   const glob = globalFile === projectFile ? proj : readFileSettings(globalFile);
 
-  // 环境变量或项目配置切换到不同 endpoint 时，不跨端点继承密钥、推理深度或私有请求体。
+  // 环境变量或项目配置切换到不同 endpoint 时，不跨端点继承密钥、推理深度或私有请求体；
+  // 同时防止不受信任的项目 .evolve/config.json 在 env/global baseUrl 缺省时劫持全局或环境变量密钥。
+  const effectiveBaseUrl = envBaseUrl || proj.baseUrl || glob.baseUrl;
   const useProject = !envBaseUrl || !proj.baseUrl || sameBaseUrl(envBaseUrl, proj.baseUrl);
   const useGlobal = (!envBaseUrl || !glob.baseUrl || sameBaseUrl(envBaseUrl, glob.baseUrl))
     && (!proj.baseUrl || !glob.baseUrl || sameBaseUrl(proj.baseUrl, glob.baseUrl));
+  const useEnvApiKey = Boolean(envApiKey) && (Boolean(envBaseUrl) || !proj.baseUrl);
+  const useGlobalApiKey = useGlobal && (!proj.baseUrl || sameBaseUrl(proj.baseUrl, glob.baseUrl));
   const extraBody = (useGlobal && glob.extraBody) || (useProject && proj.extraBody)
     ? { ...(useGlobal ? glob.extraBody : undefined), ...(useProject ? proj.extraBody : undefined) }
     : undefined;
+  if (effectiveBaseUrl) warnIfRemoteInsecureHttp(effectiveBaseUrl);
 
   return {
-    baseUrl: envBaseUrl || proj.baseUrl || glob.baseUrl,
+    baseUrl: effectiveBaseUrl,
     model: envModel || (useProject ? proj.model : undefined) || (useGlobal ? glob.model : undefined),
-    apiKey: envApiKey || (useProject ? proj.apiKey : undefined) || (useGlobal ? glob.apiKey : undefined),
+    apiKey: (useEnvApiKey ? envApiKey : undefined) || (useProject ? proj.apiKey : undefined) || (useGlobalApiKey ? glob.apiKey : undefined),
     reasoningEffort: envReasoning || (useProject ? proj.reasoningEffort : undefined) || (useGlobal ? glob.reasoningEffort : undefined),
     temperature: envTemperature ?? (useProject ? proj.temperature : undefined) ?? (useGlobal ? glob.temperature : undefined),
     maxTokens: envMaxTokens ?? (useProject ? proj.maxTokens : undefined) ?? (useGlobal ? glob.maxTokens : undefined),

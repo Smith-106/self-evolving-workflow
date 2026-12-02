@@ -24,24 +24,37 @@ export class AgentSessionStore {
       mkdirSync(dirname(this.dbPath), { recursive: true });
     }
     const db = openDb(this.dbPath);
-    db.exec([
-      'CREATE TABLE IF NOT EXISTS agent_sessions (',
-      '  id TEXT PRIMARY KEY,',
-      '  provider TEXT NOT NULL,',
-      '  status TEXT NOT NULL,',
-      '  cwd TEXT NOT NULL,',
-      '  body TEXT NOT NULL,',
-      '  updated_at TEXT NOT NULL',
-      ') STRICT;',
-    ].join('\n'));
-    this.db = db;
-    return db;
+    try {
+      db.exec([
+        'CREATE TABLE IF NOT EXISTS agent_sessions (',
+        '  id TEXT PRIMARY KEY,',
+        '  provider TEXT NOT NULL,',
+        '  status TEXT NOT NULL,',
+        '  cwd TEXT NOT NULL,',
+        '  body TEXT NOT NULL,',
+        '  updated_at TEXT NOT NULL',
+        ') STRICT;',
+      ].join('\n'));
+      this.db = db;
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   }
 
-  private tryOpenReadOnly(): DatabaseSync | undefined {
-    if (this.db) return this.db;
-    if (this.dbPath === ':memory:' || !existsSync(this.dbPath)) return undefined;
-    return this.ensureDb();
+  private withReadDb<T>(fallback: T, run: (db: DatabaseSync) => T): T {
+    if (this.db) return run(this.db);
+    if (this.dbPath === ':memory:' || !existsSync(this.dbPath)) return fallback;
+    const db = openDb(this.dbPath, true);
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_sessions'").get()) {
+        return fallback;
+      }
+      return run(db);
+    } finally {
+      db.close();
+    }
   }
 
   save(record: AgentSessionRecord): AgentSessionRecord {
@@ -69,33 +82,33 @@ export class AgentSessionStore {
   }
 
   get(id: string): AgentSessionRecord | undefined {
-    const db = this.tryOpenReadOnly();
-    if (!db) return undefined;
-    const row = db.prepare('SELECT body FROM agent_sessions WHERE id = ?').get(id) as { body?: string } | undefined;
-    return row?.body ? JSON.parse(row.body) as AgentSessionRecord : undefined;
+    return this.withReadDb(undefined, db => {
+      const row = db.prepare('SELECT body FROM agent_sessions WHERE id = ?').get(id) as { body?: string } | undefined;
+      return row?.body ? JSON.parse(row.body) as AgentSessionRecord : undefined;
+    });
   }
 
   list(filter: { provider?: string; status?: AgentSessionStatus } = {}): AgentSessionRecord[] {
-    const db = this.tryOpenReadOnly();
-    if (!db) return [];
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter.provider) {
-      clauses.push('provider = ?');
-      params.push(filter.provider);
-    }
-    if (filter.status) {
-      clauses.push('status = ?');
-      params.push(filter.status);
-    }
-    const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
-    const rows = db.prepare(`SELECT body FROM agent_sessions${where} ORDER BY updated_at DESC, id ASC`).all(...params) as Array<{ body: string }>;
-    return rows.map(row => JSON.parse(row.body) as AgentSessionRecord);
+    return this.withReadDb([], db => {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (filter.provider) {
+        clauses.push('provider = ?');
+        params.push(filter.provider);
+      }
+      if (filter.status) {
+        clauses.push('status = ?');
+        params.push(filter.status);
+      }
+      const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
+      const rows = db.prepare(`SELECT body FROM agent_sessions${where} ORDER BY updated_at DESC, id ASC`).all(...params) as Array<{ body: string }>;
+      return rows.map(row => JSON.parse(row.body) as AgentSessionRecord);
+    });
   }
 
   delete(id: string): boolean {
-    const db = this.tryOpenReadOnly();
-    if (!db) return false;
+    if (!this.db && (this.dbPath === ':memory:' || !existsSync(this.dbPath))) return false;
+    const db = this.ensureDb();
     return transaction(db, () => {
       const result = db.prepare('DELETE FROM agent_sessions WHERE id = ?').run(id);
       return Number(result.changes) > 0;

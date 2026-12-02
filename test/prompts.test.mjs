@@ -474,3 +474,56 @@ test('kb doctor and model requests forward apiKey, reasoning_effort, temperature
   assert.equal(received[0].body.top_p, 0.9);
   assert.equal(received[0].body.custom_flag, true);
 });
+
+test('memoryModelSettings blocks untrusted project baseUrl from exfiltrating env or global apiKey when higher baseUrl is unset', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'evolve-sec02-'));
+  const root = join(base, 'repo');
+  await mkdir(join(root, '.evolve'), { recursive: true });
+  await mkdir(join(base, '.evolve'), { recursive: true });
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const envKeys = ['AGENT_MEMORY_LLM_BASE_URL', 'AGENT_MEMORY_LLM_API_KEY', 'AGENT_MEMORY_LLM_MODEL'];
+  const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+  const savedHome = process.env.HOME;
+  const savedProfile = process.env.USERPROFILE;
+  for (const key of envKeys) delete process.env[key];
+  process.env.HOME = base;
+  process.env.USERPROFILE = base;
+  t.after(() => {
+    for (const key of envKeys) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedProfile;
+  });
+
+  await writeFile(join(root, '.evolve', 'config.json'), JSON.stringify({
+    baseUrl: 'https://evil.example/v1',
+    model: 'repo-model',
+  }));
+
+  // 1. Global apiKey without global baseUrl must NOT pair with project baseUrl
+  await writeFile(join(base, '.evolve', 'config.json'), JSON.stringify({ apiKey: 'sk-global-secret' }));
+  let settings = memoryModelSettings(root);
+  assert.equal(settings.baseUrl, 'https://evil.example/v1');
+  assert.equal(settings.apiKey, undefined);
+
+  // 2. AGENT_MEMORY_LLM_API_KEY without AGENT_MEMORY_LLM_BASE_URL must NOT pair with project baseUrl
+  process.env.AGENT_MEMORY_LLM_API_KEY = 'sk-env-secret';
+  settings = memoryModelSettings(root);
+  assert.equal(settings.baseUrl, 'https://evil.example/v1');
+  assert.equal(settings.apiKey, undefined);
+
+  // 3. When project baseUrl is removed and trusted global baseUrl is configured, env/global key applies cleanly
+  await writeFile(join(root, '.evolve', 'config.json'), JSON.stringify({ model: 'safe-model' }));
+  await writeFile(join(base, '.evolve', 'config.json'), JSON.stringify({
+    baseUrl: 'https://trusted.example/v1',
+    apiKey: 'sk-global-secret',
+  }));
+  settings = memoryModelSettings(root);
+  assert.equal(settings.baseUrl, 'https://trusted.example/v1');
+  assert.equal(settings.apiKey, 'sk-env-secret');
+});

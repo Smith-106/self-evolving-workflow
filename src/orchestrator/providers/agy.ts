@@ -1,3 +1,4 @@
+import { InputError } from '../../common.js';
 import { isCliAvailable } from '../command-resolver.js';
 import {
   nowIso,
@@ -65,6 +66,9 @@ export class AgyAgentSession extends BaseCliSession {
   protected prepareTurn(options: AgentTurnOptions): PreparedTurnExecution {
     const mode = this.effectiveMode(options);
     const model = this.effectiveModel(options);
+    if (options.prompt.includes('\0')) {
+      throw new InputError('Prompt cannot contain NUL bytes');
+    }
     const modelArgs = model ? ['--model', model] : [];
     const jsonEvents = this.config.providerOptions?.jsonEvents === true;
 

@@ -121,83 +121,86 @@ export class AgentManager {
   }
 
   async createSession(options: CreateAgentSessionOptions): Promise<AgentSessionRecord> {
-    const sessionId = options.sessionId
-      ? agentIdentifier(options.sessionId)
-      : `agent-${randomUUID().slice(0, 8)}`;
+    const create = async (sessionId: string): Promise<AgentSessionRecord> => {
+      if (this.active.has(sessionId) || this.store?.get(sessionId)) {
+        throw new InputError(`Agent session already exists: ${sessionId}`);
+      }
 
-    if (this.active.has(sessionId) || this.store?.get(sessionId)) {
-      throw new InputError(`Agent session already exists: ${sessionId}`);
-    }
+      const client = this.registry.get(options.provider);
+      const cwd = resolve(options.cwd);
+      const persistent = options.persistent !== false && Boolean(this.store);
 
-    const client = this.registry.get(options.provider);
-    const cwd = resolve(options.cwd);
-    const persistent = options.persistent !== false && Boolean(this.store);
+      let worktree: WorktreeInfo | undefined;
+      if (options.worktree) {
+        const spec: WorktreeSpec = options.worktree === true ? { name: sessionId } : { name: sessionId, ...options.worktree };
+        worktree = this.worktrees.create(cwd, spec);
+      }
 
-    let worktree: WorktreeInfo | undefined;
-    if (options.worktree) {
-      const spec: WorktreeSpec = options.worktree === true ? { name: sessionId } : { name: sessionId, ...options.worktree };
-      worktree = this.worktrees.create(cwd, spec);
-    }
+      const effectiveCwd = worktree ? worktree.path : cwd;
+      let session: AgentSession;
+      try {
+        session = await client.createSession({
+          ...options,
+          sessionId,
+          cwd,
+          effectiveCwd,
+          worktree,
+          persistent,
+        });
+      } catch (error) {
+        if (worktree?.created) {
+          try {
+            this.worktrees.remove(worktree.path, { force: true, deleteBranch: true, repoRoot: worktree.repoRoot });
+          } catch {
+            // 清理初始化失败的 worktree
+          }
+        }
+        throw error;
+      }
 
-    const effectiveCwd = worktree ? worktree.path : cwd;
-    let session: AgentSession;
-    try {
-      session = await client.createSession({
-        ...options,
-        sessionId,
+      const createdAt = nowIso();
+      const record: AgentSessionRecord = {
+        id: sessionId,
+        provider: client.id,
+        status: 'idle',
         cwd,
         effectiveCwd,
-        worktree,
-        persistent,
-      });
-    } catch (error) {
-      if (worktree?.created) {
-        try {
-          this.worktrees.remove(worktree.path, { force: true, deleteBranch: true, repoRoot: worktree.repoRoot });
-        } catch {
-          // 清理初始化失败的 worktree
-        }
-      }
-      throw error;
-    }
+        mode: options.mode,
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.resumeExternalSessionId ? { externalSessionId: options.resumeExternalSessionId } : {}),
+        ...(worktree ? { worktree } : {}),
+        ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
+        turns: [],
+        createdAt,
+        updatedAt: createdAt,
+      };
 
-    const createdAt = nowIso();
-    const record: AgentSessionRecord = {
-      id: sessionId,
-      provider: client.id,
-      status: 'idle',
-      cwd,
-      effectiveCwd,
-      mode: options.mode,
-      ...(options.model ? { model: options.model } : {}),
-      ...(options.resumeExternalSessionId ? { externalSessionId: options.resumeExternalSessionId } : {}),
-      ...(worktree ? { worktree } : {}),
-      ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
-      turns: [],
-      createdAt,
-      updatedAt: createdAt,
+      const unsubscribe = session.onEvent(event => this.emit(event));
+      this.active.set(sessionId, { session, record, persistent, unsubscribe });
+      if (persistent && this.store) {
+        this.store.save(record);
+      }
+
+      this.emit({
+        type: 'session_started',
+        sessionId,
+        provider: client.id,
+        cwd: effectiveCwd,
+        ...(worktree ? { worktree } : {}),
+        timestamp: createdAt,
+      });
+
+      return structuredClone(record);
     };
 
-    const unsubscribe = session.onEvent(event => this.emit(event));
-    this.active.set(sessionId, { session, record, persistent, unsubscribe });
-    if (persistent && this.store) {
-      this.store.save(record);
+    if (options.sessionId) {
+      const explicitId = agentIdentifier(options.sessionId);
+      return this.enqueueOnLane(explicitId, () => create(explicitId));
     }
-
-    this.emit({
-      type: 'session_started',
-      sessionId,
-      provider: client.id,
-      cwd: effectiveCwd,
-      ...(worktree ? { worktree } : {}),
-      timestamp: createdAt,
-    });
-
-    return structuredClone(record);
+    return create(`agent-${randomUUID().slice(0, 8)}`);
   }
 
-  async resumeSession(sessionId: string, overrides: Partial<AgentSessionConfig> = {}): Promise<AgentSessionRecord> {
-    const id = agentIdentifier(sessionId);
+  private async resumeSessionUnlocked(id: string, overrides: Partial<AgentSessionConfig> = {}): Promise<AgentSessionRecord> {
     const existing = this.active.get(id);
     if (existing) {
       if (existing.record.status === 'closed') {
@@ -231,11 +234,16 @@ export class AgentManager {
     return structuredClone(record);
   }
 
+  async resumeSession(sessionId: string, overrides: Partial<AgentSessionConfig> = {}): Promise<AgentSessionRecord> {
+    const id = agentIdentifier(sessionId);
+    return this.enqueueOnLane(id, () => this.resumeSessionUnlocked(id, overrides));
+  }
+
   async runTurn(sessionId: string, options: AgentTurnOptions): Promise<AgentTurnResult> {
     const id = agentIdentifier(sessionId);
     return this.enqueueOnLane(id, async () => {
       if (!this.active.has(id)) {
-        await this.resumeSession(id);
+        await this.resumeSessionUnlocked(id);
       }
       const managed = this.active.get(id);
       if (!managed) {
@@ -290,6 +298,11 @@ export class AgentManager {
     options: { removeWorktree?: boolean; forceWorktree?: boolean; deleteBranch?: boolean } = {},
   ): Promise<{ closed: boolean; worktreeRemoved?: boolean; branchDeleted?: string }> {
     const id = agentIdentifier(sessionId);
+    // 先在队列外中断正在进行的回合，避免等待 lane 时与活跃子进程互相死锁。
+    const inFlight = this.active.get(id);
+    if (inFlight) {
+      await inFlight.session.interrupt('session_closed').catch(() => undefined);
+    }
     return this.enqueueOnLane(id, async () => {
       const managed = this.active.get(id);
       const stored = managed?.record ?? this.store?.get(id);
@@ -384,7 +397,11 @@ export class AgentManager {
         onEvent: options.onEvent,
       });
       if (turn.status !== 'completed') {
-        throw new InputError(`${options.provider} exited with status ${turn.exitCode ?? 'unknown'}`);
+        const detail = turn.stderr?.trim();
+        throw new InputError(
+          `${options.provider} exited with status ${turn.exitCode ?? 'unknown'}` +
+            (detail ? `: ${detail.slice(0, 400)}` : ''),
+        );
       }
       return {
         executor: options.provider,
@@ -418,7 +435,11 @@ export class AgentManager {
         onEvent: options.onEvent,
       });
       if (turn.status !== 'completed') {
-        throw new InputError(`${options.provider} exited with status ${turn.exitCode ?? 'unknown'}`);
+        const detail = turn.stderr?.trim();
+        throw new InputError(
+          `${options.provider} exited with status ${turn.exitCode ?? 'unknown'}` +
+            (detail ? `: ${detail.slice(0, 400)}` : ''),
+        );
       }
       return {
         executor: options.provider,
@@ -536,6 +557,7 @@ export class AgentManager {
 
   async close(): Promise<void> {
     const entries = [...this.active.entries()];
+    await Promise.all(entries.map(([, managed]) => managed.session.interrupt('manager_closed').catch(() => undefined)));
     await Promise.all(entries.map(([id, managed]) =>
       this.enqueueOnLane(id, async () => {
         await managed.session.close();

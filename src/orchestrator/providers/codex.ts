@@ -8,7 +8,7 @@ import {
   type ProviderCapabilities,
   type WorktreeInfo,
 } from '../types.js';
-import { BaseCliSession, type PreparedTurnExecution, type TurnExecutionContext } from './base-cli-session.js';
+import { BaseCliSession, validateExternalSessionId, type PreparedTurnExecution, type TurnExecutionContext } from './base-cli-session.js';
 
 function parseCodexJsonLine(line: string, ctx: TurnExecutionContext): void {
   const trimmed = line.trim();
@@ -89,14 +89,18 @@ export class CodexAgentSession extends BaseCliSession {
       ? Boolean(providerOptions.ephemeral)
       : !this.config.persistent;
 
-    const args = this._externalSessionId
+    const externalSessionId = this._externalSessionId
+      ? validateExternalSessionId(this._externalSessionId)
+      : undefined;
+
+    const args = externalSessionId
       ? [
         '-a', 'never', 'exec', 'resume',
         '--ignore-user-config',
         ...(jsonEvents ? ['--json'] : []),
         '--skip-git-repo-check',
         ...modelArgs,
-        this._externalSessionId,
+        externalSessionId,
         '-',
       ]
       : [
