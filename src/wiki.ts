@@ -13,6 +13,7 @@ import { tokenizeWiki } from './wiki-tokens.js';
 import { appliesToContext, contextSpecificity, readWikiEntryMetadata, type WikiContext, type WikiEntryMetadata } from './wiki-entry.js';
 import type { WikiIngestOptions } from './wiki-ingest.js';
 import type { KnowledgeReads } from './knowledge-reads.js';
+import type { KnowledgeOutcome } from './knowledge-reads.js';
 import {
   computeDecayFactor,
   computeUsageContentHash,
@@ -317,21 +318,38 @@ export class Wiki {
     return entry;
   }
 
+  private ensureUsageColumns(db: DatabaseSync): void {
+    db.exec(`CREATE TABLE IF NOT EXISTS wiki_usage (
+      page_id TEXT PRIMARY KEY,
+      content_hash TEXT NOT NULL,
+      content_changed_at TEXT NOT NULL,
+      search_hits INTEGER NOT NULL DEFAULT 0,
+      read_count INTEGER NOT NULL DEFAULT 0,
+      helpful_count INTEGER NOT NULL DEFAULT 0,
+      ineffective_count INTEGER NOT NULL DEFAULT 0,
+      conflict_count INTEGER NOT NULL DEFAULT 0,
+      last_hit_at TEXT,
+      last_read_at TEXT,
+      last_feedback_at TEXT
+    )`);
+    const cols = new Set((db.prepare('PRAGMA table_info(wiki_usage)').all() as Array<{ name: string }>).map(col => col.name));
+    for (const [col, def] of [
+      ['helpful_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['ineffective_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['conflict_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['last_feedback_at', 'TEXT'],
+    ] as const) {
+      if (!cols.has(col)) db.exec(`ALTER TABLE wiki_usage ADD COLUMN ${col} ${def}`);
+    }
+  }
+
   private withUsageWriter(run: (db: DatabaseSync) => void): void {
     const indexPath = this.readableIndexPath();
     if (!indexPath) return;
     let db: DatabaseSync | undefined;
     try {
       db = openDb(indexPath);
-      db.exec(`CREATE TABLE IF NOT EXISTS wiki_usage (
-        page_id TEXT PRIMARY KEY,
-        content_hash TEXT NOT NULL,
-        content_changed_at TEXT NOT NULL,
-        search_hits INTEGER NOT NULL DEFAULT 0,
-        read_count INTEGER NOT NULL DEFAULT 0,
-        last_hit_at TEXT,
-        last_read_at TEXT
-      )`);
+      this.ensureUsageColumns(db);
       transaction(db, () => run(db!));
     } catch {
       // 只读索引或锁冲突时静默降级，不阻塞检索。
@@ -363,6 +381,21 @@ export class Wiki {
     });
   }
 
+  recordFeedback(pageId: string, outcome: KnowledgeOutcome, body = '', updatedAt = new Date().toISOString(), now = new Date().toISOString()): void {
+    if (!pageId) return;
+    const column = outcome === 'adopted' || outcome === 'helpful'
+      ? 'helpful_count'
+      : outcome === 'conflict'
+        ? 'conflict_count'
+        : 'ineffective_count';
+    this.withUsageWriter(db => {
+      db.prepare(`INSERT OR IGNORE INTO wiki_usage (page_id, content_hash, content_changed_at) VALUES (?, ?, ?)`)
+        .run(pageId, computeUsageContentHash(body), updatedAt);
+      db.prepare(`UPDATE wiki_usage SET ${column} = ${column} + 1, last_feedback_at = ? WHERE page_id = ?`)
+        .run(now, pageId);
+    });
+  }
+
   getUsage(pageId: string): KnowledgeUsageRecord | undefined {
     return this.getUsageMap([pageId]).get(pageId);
   }
@@ -375,11 +408,16 @@ export class Wiki {
     try {
       const hasUsage = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wiki_usage'").get();
       if (!hasUsage) return map;
+      const cols = new Set((db.prepare('PRAGMA table_info(wiki_usage)').all() as Array<{ name: string }>).map(col => col.name));
+      const feedbackCols = cols.has('helpful_count') && cols.has('ineffective_count') && cols.has('conflict_count')
+        ? ', helpful_count, ineffective_count, conflict_count, last_feedback_at'
+        : '';
       const where = pageIds?.length ? `WHERE page_id IN (${pageIds.map(() => '?').join(',')})` : '';
-      const rows = db.prepare(`SELECT page_id, content_hash, content_changed_at, search_hits, read_count, last_hit_at, last_read_at
+      const rows = db.prepare(`SELECT page_id, content_hash, content_changed_at, search_hits, read_count, last_hit_at, last_read_at${feedbackCols}
         FROM wiki_usage ${where}`).all(...(pageIds?.length ? pageIds : [])) as Array<{
           page_id: string; content_hash: string; content_changed_at: string;
           search_hits: number; read_count: number; last_hit_at: string | null; last_read_at: string | null;
+          helpful_count?: number; ineffective_count?: number; conflict_count?: number; last_feedback_at?: string | null;
         }>;
       for (const row of rows) {
         map.set(row.page_id, {
@@ -387,8 +425,12 @@ export class Wiki {
           contentChangedAt: row.content_changed_at,
           searchHits: row.search_hits,
           readCount: row.read_count,
+          ...(row.helpful_count ? { helpfulCount: row.helpful_count } : {}),
+          ...(row.ineffective_count ? { ineffectiveCount: row.ineffective_count } : {}),
+          ...(row.conflict_count ? { conflictCount: row.conflict_count } : {}),
           ...(row.last_hit_at ? { lastHitAt: row.last_hit_at } : {}),
           ...(row.last_read_at ? { lastReadAt: row.last_read_at } : {}),
+          ...(row.last_feedback_at ? { lastFeedbackAt: row.last_feedback_at } : {}),
         });
       }
       return map;
@@ -643,6 +685,10 @@ function readHits(
 ) {
   const hasSources = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='page_sources'").get();
   const hasUsage = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wiki_usage'").get();
+  const usageCols = hasUsage
+    ? new Set((db.prepare('PRAGMA table_info(wiki_usage)').all() as Array<{ name: string }>).map(col => col.name))
+    : new Set<string>();
+  const hasFeedbackCols = usageCols.has('helpful_count') && usageCols.has('ineffective_count') && usageCols.has('conflict_count');
   const modeVisibility = hasEntries && entryMode
     ? (entryMode === 'reference'
       ? "AND (e.page_id IS NULL OR json_extract(e.metadata, '$.mode') = ?)"
@@ -661,8 +707,9 @@ function readHits(
     ...(metadata ? { entry: JSON.parse(metadata) as WikiEntryMetadata } : {}),
   }]));
   const usageRows = hasUsage
-    ? db.prepare('SELECT page_id, content_changed_at, read_count FROM wiki_usage').all() as Array<{
+    ? db.prepare(`SELECT page_id, content_changed_at, read_count${hasFeedbackCols ? ', helpful_count, ineffective_count, conflict_count' : ''} FROM wiki_usage`).all() as Array<{
         page_id: string; content_changed_at: string; read_count: number;
+        helpful_count?: number; ineffective_count?: number; conflict_count?: number;
       }>
     : [];
   const usageById = new Map(usageRows.map(row => [row.page_id, row]));
@@ -687,7 +734,15 @@ function readHits(
       const decayKind: KnowledgeDecayKind = page.entry?.mode ?? 'reference';
       const usage = usageById.get(hit.id);
       const timeFactor = shouldDecay && usage?.content_changed_at
-        ? computeDecayFactor({ kind: decayKind, contentChangedAt: usage.content_changed_at, readCount: usage.read_count, nowMs })
+        ? computeDecayFactor({
+            kind: decayKind,
+            contentChangedAt: usage.content_changed_at,
+            readCount: usage.read_count,
+            helpfulCount: usage.helpful_count ?? 0,
+            ineffectiveCount: usage.ineffective_count ?? 0,
+            conflictCount: usage.conflict_count ?? 0,
+            nowMs,
+          })
         : 1;
       const conflictFactor = page.entry?.confidence === 'contested'
         ? 0.5

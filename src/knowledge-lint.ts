@@ -22,8 +22,10 @@ export interface KnowledgeLintFinding {
   category:
     | 'potential_conflict'
     | 'exact_duplicate'
+    | 'subset_duplicate'
     | 'needs_review'
     | 'stale_knowledge'
+    | 'bloated_memory'
     | 'broken_wikilink'
     | 'orphan_page'
     | 'stale_code_anchor'
@@ -48,6 +50,8 @@ export interface KnowledgeLintReport {
     wiki_stale: number;
     episodic_total: number;
     episodic_stale: number;
+    episodic_superseded: number;
+    episodic_bloated: number;
     findings_total: number;
     p0: number;
     p1: number;
@@ -60,6 +64,9 @@ export interface KnowledgeLintReport {
   usage: {
     search_hits_total: number;
     read_count_total: number;
+    helpful_feedback_total: number;
+    ineffective_feedback_total: number;
+    conflict_feedback_total: number;
     exposure_concentration: UsageConcentration;
   };
   findings: KnowledgeLintFinding[];
@@ -69,7 +76,7 @@ function stableFindingId(category: string, ...parts: string[]): string {
   return `lint-${createHash('sha256').update(JSON.stringify([category, ...parts])).digest('hex').slice(0, 12)}`;
 }
 
-const CODE_PATH_RE = /(?:^|[\s`"'(])((?:src|test|skills|docs|scripts|agents|rules)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)/g;
+const CODE_PATH_RE = /(?:^|[\s`"'(])((?:src|test|skills|docs|scripts|agents|rules|apps|packages)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)/g;
 
 function extractRepoPathAnchors(text: string): string[] {
   const paths = new Set<string>();
@@ -82,11 +89,11 @@ function extractRepoPathAnchors(text: string): string[] {
   return [...paths];
 }
 
-function listAllMemories(layer: KnowledgeLayer): MemoryRecord[] {
+function listAllMemories(layer: KnowledgeLayer, status: 'active' | 'non_active' | 'all' = 'active'): MemoryRecord[] {
   if (!layer.memory) return [];
   const all: MemoryRecord[] = [];
   for (let page = 1; ; page++) {
-    const batch = layer.memory.list({ limit: 100, page });
+    const batch = layer.memory.list({ limit: 100, page, status });
     all.push(...batch.results);
     if (!batch.pagination || batch.pagination.nextPage === null) break;
   }
@@ -113,11 +120,16 @@ export function lintKnowledge(options: {
 
   let episodicTotal = 0;
   let episodicStale = 0;
+  let episodicSuperseded = 0;
+  let episodicBloated = 0;
   let episodicFreshnessSum = 0;
 
   const hitCounts: number[] = [];
   let totalSearchHits = 0;
   let totalReadCount = 0;
+  let totalHelpful = 0;
+  let totalIneffective = 0;
+  let totalConflictFeedback = 0;
 
   for (const layer of options.layers) {
     if (layer.wiki?.hasWiki()) {
@@ -146,6 +158,9 @@ export function lintKnowledge(options: {
           hitCounts.push(usage.searchHits);
           totalSearchHits += usage.searchHits;
           totalReadCount += usage.readCount;
+          totalHelpful += usage.helpfulCount ?? 0;
+          totalIneffective += usage.ineffectiveCount ?? 0;
+          totalConflictFeedback += usage.conflictCount ?? 0;
         }
 
         if (status === 'deprecated') {
@@ -186,7 +201,30 @@ export function lintKnowledge(options: {
 
         const changedAt = usage?.contentChangedAt ?? page.updatedAt;
         const readCount = usage?.readCount ?? 0;
-        const factor = computeDecayFactor({ kind: mode, contentChangedAt: changedAt, readCount, nowMs });
+        const ineffectiveCount = usage?.ineffectiveCount ?? 0;
+        const conflictCount = usage?.conflictCount ?? 0;
+        if ((ineffectiveCount > 0 || conflictCount > 0) && status === 'active' &&
+            page.entry?.confidence !== 'contested' && !page.entry?.conflictsWith?.length) {
+          findings.push({
+            id: stableFindingId('wiki_negative_feedback', layer.scope, page.id),
+            severity: conflictCount > 0 ? 'P1' : 'P2',
+            category: 'needs_review',
+            storageKind: 'wiki',
+            scope: layer.scope,
+            targets: [page.id],
+            evidence: `${page.id} received negative feedback (ineffective=${ineffectiveCount}, conflict=${conflictCount})`,
+            suggested_action: `Review ${page.id} against recent evidence and update or retire via evolve kb propose.`,
+          });
+        }
+        const factor = computeDecayFactor({
+          kind: mode,
+          contentChangedAt: changedAt,
+          readCount,
+          helpfulCount: usage?.helpfulCount ?? 0,
+          ineffectiveCount,
+          conflictCount,
+          nowMs,
+        });
         wikiFreshnessSum += factor;
         if (isStaleDecayFactor(factor)) {
           wikiStale++;
@@ -288,7 +326,8 @@ export function lintKnowledge(options: {
     }
 
     if (layer.memory) {
-      const memories = listAllMemories(layer);
+      const memories = listAllMemories(layer, 'active');
+      episodicSuperseded += listAllMemories(layer, 'non_active').length;
       const usageMap = layer.memory.getUsageMap();
       for (const mem of memories) {
         episodicTotal++;
@@ -297,10 +336,48 @@ export function lintKnowledge(options: {
           hitCounts.push(usage.searchHits);
           totalSearchHits += usage.searchHits;
           totalReadCount += usage.readCount;
+          totalHelpful += usage.helpfulCount ?? 0;
+          totalIneffective += usage.ineffectiveCount ?? 0;
+          totalConflictFeedback += usage.conflictCount ?? 0;
         }
         const changedAt = usage?.contentChangedAt ?? mem.updatedAt;
         const readCount = usage?.readCount ?? 0;
-        const factor = computeDecayFactor({ kind: 'episodic', contentChangedAt: changedAt, readCount, nowMs });
+        const ineffectiveCount = usage?.ineffectiveCount ?? 0;
+        const conflictCount = usage?.conflictCount ?? 0;
+        if (ineffectiveCount > 0 || conflictCount > 0) {
+          findings.push({
+            id: stableFindingId('episodic_negative_feedback', layer.scope, mem.id),
+            severity: conflictCount > 0 ? 'P1' : 'P2',
+            category: 'needs_review',
+            storageKind: 'memory',
+            scope: layer.scope,
+            targets: [mem.id],
+            evidence: `Episodic ${mem.id.slice(0, 12)} received negative feedback (ineffective=${ineffectiveCount}, conflict=${conflictCount})`,
+            suggested_action: `Inspect with evolve kb get ${mem.id.slice(0, 12)}; update, supersede, or delete if obsolete.`,
+          });
+        }
+        if (mem.content.length > 8000) {
+          episodicBloated++;
+          findings.push({
+            id: stableFindingId('bloated_memory', layer.scope, mem.id),
+            severity: mem.content.length > 32000 ? 'P1' : 'P2',
+            category: 'bloated_memory',
+            storageKind: 'memory',
+            scope: layer.scope,
+            targets: [mem.id],
+            evidence: `Episodic ${mem.id.slice(0, 12)} length=${mem.content.length} chars (v${mem.version}) exceeds 8000 chars`,
+            suggested_action: `Condense ${mem.id.slice(0, 12)} or split into concise atomic memories via evolve kb update / kb add --supersedes.`,
+          });
+        }
+        const factor = computeDecayFactor({
+          kind: 'episodic',
+          contentChangedAt: changedAt,
+          readCount,
+          helpfulCount: usage?.helpfulCount ?? 0,
+          ineffectiveCount,
+          conflictCount,
+          nowMs,
+        });
         episodicFreshnessSum += factor;
         if (isStaleDecayFactor(factor)) {
           episodicStale++;
@@ -312,23 +389,31 @@ export function lintKnowledge(options: {
             scope: layer.scope,
             targets: [mem.id],
             evidence: `Episodic ${mem.id.slice(0, 12)} freshness=${factor.toFixed(2)} (< 0.50), read_count=${readCount}`,
-            suggested_action: `Inspect with evolve kb get ${mem.id.slice(0, 12)}; delete or update if obsolete.`,
+            suggested_action: `Inspect with evolve kb get ${mem.id.slice(0, 12)}; delete, supersede, or update if obsolete.`,
           });
         }
       }
       const memConflicts = findCorpusConflicts(
-        memories.slice(0, 300).map(mem => ({ id: mem.id, content: mem.content })),
+        memories.map(mem => ({ id: mem.id, content: mem.content })),
+        { maxPairs: 300, includeContainment: true },
       );
       for (const conflict of memConflicts) {
+        const isContainment = conflict.reason === 'subset_containment';
         findings.push({
-          id: stableFindingId(`mem-${conflict.relation}`, layer.scope, conflict.leftId, conflict.rightId),
+          id: stableFindingId(`mem-${conflict.relation}-${conflict.reason}`, layer.scope, conflict.leftId, conflict.rightId),
           severity: conflict.relation === 'conflict' ? 'P1' : 'P2',
-          category: conflict.relation === 'same_content' ? 'exact_duplicate' : 'potential_conflict',
+          category: conflict.relation === 'same_content'
+            ? 'exact_duplicate'
+            : isContainment
+              ? 'subset_duplicate'
+              : 'potential_conflict',
           storageKind: 'memory',
           scope: layer.scope,
           targets: [conflict.leftId, conflict.rightId],
           evidence: `Episodic ${conflict.leftId.slice(0, 12)} vs ${conflict.rightId.slice(0, 12)}: ${conflict.reason} (score=${conflict.score.toFixed(2)})`,
-          suggested_action: `Inspect both records via evolve kb get and update or delete the outdated episodic memory.`,
+          suggested_action: isContainment
+            ? `Inspect both records via evolve kb get and consolidate or supersede the redundant subset memory.`
+            : `Inspect both records via evolve kb get and update, supersede, or delete the outdated episodic memory.`,
         });
       }
     }
@@ -369,6 +454,8 @@ export function lintKnowledge(options: {
       wiki_stale: wikiStale,
       episodic_total: episodicTotal,
       episodic_stale: episodicStale,
+      episodic_superseded: episodicSuperseded,
+      episodic_bloated: episodicBloated,
       findings_total: findings.length,
       p0: findings.filter(item => item.severity === 'P0').length,
       p1: findings.filter(item => item.severity === 'P1').length,
@@ -381,6 +468,9 @@ export function lintKnowledge(options: {
     usage: {
       search_hits_total: totalSearchHits,
       read_count_total: totalReadCount,
+      helpful_feedback_total: totalHelpful,
+      ineffective_feedback_total: totalIneffective,
+      conflict_feedback_total: totalConflictFeedback,
       exposure_concentration: concentration,
     },
     findings,

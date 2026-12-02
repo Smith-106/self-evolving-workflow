@@ -780,7 +780,10 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
       const input = (content: string | undefined): KnowledgeInput => ({
         kind, id: values.id, title: values.title, content,
         type: values.type, scene: values.scene ?? values.task, session: values.session,
-        priority: numberOption(values.priority, 'priority'), scope: values['entry-scope'], categories: values.category,
+        priority: numberOption(values.priority, 'priority'),
+        status: values.status as KnowledgeInput['status'],
+        supersedes: values.supersedes,
+        scope: values['entry-scope'], categories: values.category,
         sources: values.evidence,
       });
       if (action === 'add') return print(withTrace(await kb.add(input(values.content ?? args.join(' ')), mutationOptions)));
@@ -872,6 +875,9 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
       if (!traceFile || !initialTrace || !knowledgeReads) throw new InputError('Feedback requires an existing --reads receipt');
       const result = knowledgeReads.recordFeedback(requireText(args[0], 'full knowledge ID'),
         requireText(values.outcome, 'outcome'), values.evidence ?? [], values['content-hash']);
+      if (result.kind !== 'code') {
+        openKnowledge(false).recordFeedback(result.id, result.outcome, scope);
+      }
       persistTrace();
       return print(withTrace(result));
     }

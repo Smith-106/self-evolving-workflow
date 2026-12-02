@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { InputError, NotFoundError, pageOffset, pagination, requireText, searchLimit } from './common.js';
-import type { KnowledgeReads } from './knowledge-reads.js';
-import type { MemoryRecord, MemoryStore } from './memory.js';
+import type { KnowledgeOutcome, KnowledgeReads } from './knowledge-reads.js';
+import type { MemoryLifecycleStatus, MemoryRecord, MemoryStore } from './memory.js';
 import { rrfMerge } from './upstream/search-utils.js';
 import { slugify } from './upstream/slug.js';
 import { applyWikiChange, proposeWikiChange } from './wiki-change.js';
@@ -34,6 +34,9 @@ export interface KnowledgeInput {
   scene?: string;
   session?: string;
   priority?: number;
+  status?: KnowledgeStatus | MemoryLifecycleStatus;
+  supersededBy?: string;
+  supersedes?: string[];
   sourceMessageIds?: string[];
   scope?: string[];
   categories?: string[];
@@ -103,6 +106,7 @@ export interface KnowledgeRecord {
   scene?: string;
   session?: string;
   priority?: number;
+  supersededBy?: string;
   exactValues?: string[];
   sourceMessageScope?: 'messages' | 'turn';
   createdAt?: string;
@@ -150,7 +154,7 @@ function memoryToRecord(record: MemoryRecord, scope: KnowledgeLayerScope, score?
     storageKind: 'memory',
     authority: 'unverified_episodic',
     scope,
-    status: 'active',
+    status: record.status === 'active' ? 'active' : 'deprecated',
     title: record.type || 'episodic',
     snippet: makeSnippet(record.content),
     content: record.content,
@@ -159,6 +163,7 @@ function memoryToRecord(record: MemoryRecord, scope: KnowledgeLayerScope, score?
     scene: record.scene,
     session: record.session,
     priority: record.priority,
+    ...(record.supersededBy ? { supersededBy: record.supersededBy } : {}),
     ...(record.exactValues ? { exactValues: record.exactValues } : {}),
     ...(record.sourceMessageScope ? { sourceMessageScope: record.sourceMessageScope } : {}),
     createdAt: record.createdAt,
@@ -256,6 +261,13 @@ function lookupScopeRecord(filters: KnowledgeFilters): Record<string, unknown> {
   };
 }
 
+function toMemoryStatus(value: KnowledgeStatus | MemoryLifecycleStatus | undefined): MemoryLifecycleStatus | undefined {
+  if (value === undefined) return undefined;
+  if (value === 'deprecated') return 'superseded';
+  if (value === 'active' || value === 'superseded' || value === 'archived') return value;
+  throw new InputError(`Unsupported episodic status: ${value}`);
+}
+
 /**
  * 统一知识库存储门面：合并 SQLite episodic 记忆与 Markdown Wiki 条目为单一 CRUD 模型。
  */
@@ -295,7 +307,19 @@ export class KnowledgeStore {
         throw new InputError(`Knowledge record already exists: ${input.id}`);
       }
       const content = requireText(input.content, 'content');
-      const existing = layer.memory.list({ limit: 100, page: 1 }).results;
+      const recent = layer.memory.list({ limit: 100, page: 1 }).results;
+      let matched: MemoryRecord[] = [];
+      try {
+        matched = (await layer.memory.search(content.slice(0, 200), {
+          limit: 100, trackUsage: false, applyDecay: false,
+        })).results;
+      } catch {
+        // 仅含停用词或符号时跳过检索补集，保留最新 100 条比对。
+      }
+      const existingMap = new Map<string, MemoryRecord>();
+      for (const item of [...recent, ...matched]) {
+        if (!existingMap.has(item.id)) existingMap.set(item.id, item);
+      }
       const saved = await layer.memory.create({
         id: input.id,
         content,
@@ -303,11 +327,23 @@ export class KnowledgeStore {
         scene: input.scene,
         session: input.session,
         priority: input.priority,
+        status: toMemoryStatus(input.status),
+        supersededBy: input.supersededBy,
         sourceMessageIds: input.sourceMessageIds ?? input.sources,
       });
+      const supersededIds = new Set<string>();
+      for (const target of input.supersedes ?? []) {
+        const resolved = layer.memory.get(target, { trackUsage: false });
+        if (resolved && resolved.id !== saved.id) {
+          await layer.memory.update(resolved.id, { status: 'superseded', supersededBy: saved.id });
+          supersededIds.add(resolved.id);
+        }
+      }
       const conflicts = findHeuristicConflicts(
         { id: saved.id, content },
-        existing.map(item => ({ id: item.id, content: item.content, sources: item.sourceMessageIds })),
+        [...existingMap.values()]
+          .filter(item => !supersededIds.has(item.id))
+          .map(item => ({ id: item.id, content: item.content, sources: item.sourceMessageIds })),
         { maxResults: 5 },
       ).filter(item => item.relation !== 'overlap');
       const record = memoryToRecord(saved, layer.scope);
@@ -395,10 +431,14 @@ export class KnowledgeStore {
 
       let memoryRecord: KnowledgeRecord | undefined;
       if (wantMemory && layer.memory) {
-        const statusAllowsMemory = !filters.status || filters.status === 'all' || filters.status === 'active';
-        if (statusAllowsMemory) {
-          const found = layer.memory.get(key, readOpts);
-          if (found) memoryRecord = memoryToRecord(found, layer.scope);
+        const found = layer.memory.get(key, { ...readOpts, trackUsage: false });
+        if (found) {
+          const memoryAsKnowledgeStatus = found.status === 'active' ? 'active' : 'deprecated';
+          const statusAllowsMemory = !filters.status || filters.status === 'all' || filters.status === memoryAsKnowledgeStatus;
+          if (statusAllowsMemory) {
+            const tracked = trackUsage || filters.knowledgeReads ? layer.memory.get(key, readOpts) : found;
+            if (tracked) memoryRecord = memoryToRecord(tracked, layer.scope);
+          }
         }
       }
 
@@ -459,15 +499,24 @@ export class KnowledgeStore {
       if (existingMemory && layer.memory) {
         assertNoEpisodicWikiMetadata(input);
         const sourceMessageIds = input.sourceMessageIds ?? input.sources;
+        const nextStatus = toMemoryStatus(input.status);
         const updated = await layer.memory.update(existingMemory.id, {
           ...(input.content !== undefined ? { content: input.content } : {}),
           ...(input.type !== undefined ? { type: input.type } : {}),
           ...(input.scene !== undefined ? { scene: input.scene } : {}),
           ...(input.session !== undefined ? { session: input.session } : {}),
           ...(input.priority !== undefined ? { priority: input.priority } : {}),
+          ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+          ...(input.supersededBy !== undefined ? { supersededBy: input.supersededBy } : {}),
           ...(sourceMessageIds !== undefined ? { sourceMessageIds } : {}),
         });
         if (!updated) throw new NotFoundError(`Knowledge record not found: ${key}`);
+        for (const target of input.supersedes ?? []) {
+          const resolved = layer.memory.get(target, { trackUsage: false });
+          if (resolved && resolved.id !== updated.id) {
+            await layer.memory.update(resolved.id, { status: 'superseded', supersededBy: updated.id });
+          }
+        }
         return memoryToRecord(updated, layer.scope);
       }
     }
@@ -561,8 +610,9 @@ export class KnowledgeStore {
       filters.paths?.length || filters.includePathScoped,
     );
     const includeMemory = (!filters.kind || filters.kind === 'episodic') &&
-      (statusFilter === 'active' || statusFilter === 'all') &&
+      (statusFilter === 'active' || statusFilter === 'deprecated' || statusFilter === 'all') &&
       !hasWikiOnlyFilters;
+    const memoryStatusFilter = statusFilter === 'all' ? 'all' : statusFilter === 'deprecated' ? 'non_active' : 'active';
 
     const wikiRecords: KnowledgeRecord[] = [];
     const memoryRecords: KnowledgeRecord[] = [];
@@ -601,6 +651,7 @@ export class KnowledgeStore {
             type: filters.type,
             scene: episodicScene,
             session: filters.session,
+            status: memoryStatusFilter,
           });
           for (const rec of batch.results) {
             if (seenMemory.has(rec.id)) continue;
@@ -630,6 +681,49 @@ export class KnowledgeStore {
         .map(item => item.rawId);
       if (memoryIds.length && layer.memory) layer.memory.recordHits(memoryIds);
     }
+  }
+
+  recordFeedback(id: string, outcome: KnowledgeOutcome, scope: KnowledgeScope = 'local'): boolean {
+    for (const layer of this.layersForScope(scope)) {
+      const wikiEntry = layer.wiki?.hasWiki() ? layer.wiki.getEntry(id, { trackUsage: false }) : null;
+      if (wikiEntry && layer.wiki) {
+        layer.wiki.recordFeedback(wikiEntry.id, outcome, wikiEntry.body, wikiEntry.updatedAt);
+        return true;
+      }
+      const memRecord = layer.memory?.get(id, { trackUsage: false });
+      if (memRecord && layer.memory) {
+        layer.memory.recordFeedback(memRecord.id, outcome);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getFeedbackPenalties(scope: KnowledgeScope = 'local'): Map<string, number> {
+    const penalties = new Map<string, number>();
+    const penaltyOf = (ineffective = 0, conflict = 0) =>
+      ineffective > 0 || conflict > 0 ? 1 / (1 + 0.6 * ineffective + 1.2 * conflict) : 1;
+    for (const layer of this.layersForScope(scope)) {
+      if (layer.wiki) {
+        const wikiPages = layer.wiki.hasWiki() ? new Map(readWikiPages(layer.wiki.root).map(item => [item.id, item])) : new Map();
+        for (const [id, usage] of layer.wiki.getUsageMap()) {
+          const factor = penaltyOf(usage.ineffectiveCount, usage.conflictCount);
+          if (factor >= 1) continue;
+          const kind = wikiPages.get(id)?.entry?.mode ?? 'reference';
+          const key = `${kind}:${id}`;
+          if (!penalties.has(key)) penalties.set(key, factor);
+        }
+      }
+      if (layer.memory) {
+        for (const [id, usage] of layer.memory.getUsageMap()) {
+          const factor = penaltyOf(usage.ineffectiveCount, usage.conflictCount);
+          if (factor >= 1) continue;
+          const key = `episodic:${id}`;
+          if (!penalties.has(key)) penalties.set(key, factor);
+        }
+      }
+    }
+    return penalties;
   }
 
   getSearchHitCounts(scope: KnowledgeScope = 'local'): Map<string, number> {
@@ -666,8 +760,9 @@ export class KnowledgeStore {
       filters.paths?.length || filters.includePathScoped,
     );
     const includeMemory = (!filters.kind || filters.kind === 'episodic') &&
-      (statusFilter === 'active' || statusFilter === 'all') &&
+      (statusFilter === 'active' || statusFilter === 'deprecated' || statusFilter === 'all') &&
       !hasWikiOnlyFilters;
+    const memoryStatusFilter = statusFilter === 'all' ? 'all' : statusFilter === 'deprecated' ? 'non_active' : 'active';
 
     const wikiBuckets: KnowledgeRecord[] = [];
     const memoryBuckets: KnowledgeRecord[] = [];
@@ -752,6 +847,7 @@ export class KnowledgeStore {
             type: filters.type,
             scene: episodicScene,
             session: filters.session,
+            status: memoryStatusFilter,
             nowMs: filters.nowMs,
             applyDecay: filters.applyDecay,
             trackUsage: false,
@@ -793,6 +889,7 @@ export class KnowledgeStore {
     }
 
     // 同一存储域在跨层（project/global）去重后再融合，避免全局重复条目抬高自身排名。
+    const feedbackPenalties = filters.applyDecay !== false ? this.getFeedbackPenalties(filters.scope ?? 'local') : new Map<string, number>();
     const fused = rrfMerge(
       [wikiBuckets, memoryBuckets].filter(bucket => bucket.length > 0),
       item => `${item.kind}:${item.id}`,
@@ -804,9 +901,10 @@ export class KnowledgeStore {
           : item.conflictsWith?.length
             ? 0.7
             : 1;
+      const feedbackFactor = feedbackPenalties.get(`${item.kind}:${item.id}`) ?? 1;
       return {
         ...item,
-        score: rrfScore * authorityWeights[item.kind] * conflictFactor,
+        score: rrfScore * authorityWeights[item.kind] * conflictFactor * feedbackFactor,
       };
     }).sort((left, right) =>
       right.score - left.score || `${left.kind}:${left.id}`.localeCompare(`${right.kind}:${right.id}`));
@@ -819,6 +917,11 @@ export class KnowledgeStore {
           getScore: item => item.score,
           searchHits: this.getSearchHitCounts(filters.scope ?? 'local'),
           minRelevanceRatio: 0.65,
+          isEligible: item =>
+            item.status === 'active' &&
+            item.confidence !== 'contested' &&
+            !item.conflictsWith?.length &&
+            !feedbackPenalties.has(`${item.kind}:${item.id}`),
         })
       : fused;
 

@@ -263,7 +263,7 @@ export interface UnifiedCodeHit {
 export type UnifiedSearchHit = (KnowledgeRecord & { score: number }) | UnifiedCodeHit;
 
 export interface UnifiedSearchSources {
-  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts'>>;
+  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties'>>;
   code?: Pick<CodeGraph, 'search'>;
 }
 
@@ -365,15 +365,20 @@ function uniqueProjectFirst<T extends { kind: string; id: string; scope: string 
   return [...unique.values()];
 }
 
-function fuseSearchLists(lists: UnifiedSearchHit[][], query: string): UnifiedSearchHit[] {
+function fuseSearchLists(
+  lists: UnifiedSearchHit[][],
+  query: string,
+  feedbackPenalties: ReadonlyMap<string, number> = new Map(),
+): UnifiedSearchHit[] {
   const concepts = extractQueryConcepts(query);
   return rrfMerge(lists.map(uniqueProjectFirst), hitKey, CROSS_SOURCE_RRF_K)
     .map(({ rrfScore, ...hit }) => {
       const conflictFactor = hit.source === 'kb'
         ? (hit.confidence === 'contested' ? 0.5 : hit.status === 'needs_review' ? 0.6 : hit.conflictsWith?.length ? 0.7 : 1)
         : 1;
+      const feedbackFactor = hit.source === 'kb' ? (feedbackPenalties.get(hitKey(hit)) ?? 1) : 1;
       const coverageFactor = computeQueryCoverageFactor(hit, concepts);
-      return { ...hit, score: rrfScore * authorityWeights[hit.kind] * conflictFactor * coverageFactor };
+      return { ...hit, score: rrfScore * authorityWeights[hit.kind] * conflictFactor * feedbackFactor * coverageFactor };
     })
     .sort((left, right) => right.score - left.score || hitKey(left).localeCompare(hitKey(right)));
 }
@@ -523,8 +528,14 @@ export async function unifiedSearch(
     Promise.all(kinds.map(readKnowledge)),
     readCode(),
   ]);
-  const merged = fuseSearchLists([...knowledgeLists, code], text);
+  const feedbackPenalties = applyDecay !== false && from.includes('kb') && sources.kb?.getFeedbackPenalties
+    ? sources.kb.getFeedbackPenalties(scope)
+    : new Map<string, number>();
+  const merged = fuseSearchLists([...knowledgeLists, code], text, feedbackPenalties);
   const hitCounts = explore !== false && from.includes('kb') ? sources.kb?.getSearchHitCounts?.(scope) : undefined;
+  const isExploreEligible = (hit: UnifiedSearchHit) =>
+    hit.source !== 'kb' ||
+    (hit.status === 'active' && hit.confidence !== 'contested' && !hit.conflictsWith?.length && !feedbackPenalties.has(hitKey(hit)));
   const recordKbHits = (items: ReadonlyArray<UnifiedSearchHit>) => {
     if (trackUsage === false || !sources.kb?.recordHits) return;
     const kbItems = items.filter((item): item is KnowledgeRecord & { score: number } => item.source === 'kb');
@@ -535,6 +546,7 @@ export async function unifiedSearch(
       ? applyBoundedExploration(merged, {
           limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
           minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
+          isEligible: isExploreEligible,
         })
       : merged;
     const results = ranked.slice(offset, offset + limit);
@@ -561,12 +573,14 @@ export async function unifiedSearch(
     ? applyBoundedExploration(rawReferences, {
         limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
         minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
+        isEligible: isExploreEligible,
       })
     : rawReferences).slice(0, limit);
   const episodic = (hitCounts?.size
     ? applyBoundedExploration(rawEpisodic, {
         limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
         minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
+        isEligible: isExploreEligible,
       })
     : rawEpisodic).slice(0, limit);
   recordKbHits([
