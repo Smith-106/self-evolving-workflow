@@ -7,7 +7,7 @@ import { withMemoryFileTransaction } from './memory-file-lock.js';
 import { readMemoryHookJobs } from './memory-hook-jobs.js';
 import type { ConversationMessage } from './memory.js';
 import { closeoutDbPath } from './wiki-change.js';
-import { evolveSessionReceipt, nativeCloseoutProject, readEvolveSessions, readNativeCloseoutJobs, sessionEvolveSignals } from './workflow-runtime.js';
+import { evolveSessionReceipt, nativeCloseoutProject, readEvolveSessions, readNativeCloseoutJobs, sessionEvolveSignals } from './runtime/session-queries.js';
 
 export type ReminderKind = 'evolve_signal' | 'closeout_candidate';
 

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { InputError } from './common.js';
 import { learningIndex, listSkillLearnings, type SkillLearning } from './skill-addition.js';
-import { readEvolveSessions, runOutcome } from './workflow-runtime.js';
+import { readEvolveSessions, runOutcome } from './runtime/session-queries.js';
 
 /** learning 数量超过阈值时，应把它们整合进 Skill 正文而不是继续追加。 */
 export const LEARNING_LIMITS = { inline: 3, total: 8 } as const;

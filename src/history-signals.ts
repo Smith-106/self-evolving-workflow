@@ -14,7 +14,7 @@ import {
 } from './memory-history.js';
 import type { LlmClient } from './upstream/llm.js';
 import { readWikiPages, Wiki } from './wiki.js';
-import { readEvolveSessions, sessionEvolveSignals, workflowDbPath } from './workflow-runtime.js';
+import { readEvolveSessions, sessionEvolveSignals, workflowDbPath } from './runtime/session-queries.js';
 
 export type SignalSourceKind = 'transcript' | 'memory' | 'wiki' | 'llm';
 

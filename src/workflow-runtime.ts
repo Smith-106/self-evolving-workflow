@@ -1,382 +1,41 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import {
   evolveDir, evolvePath, InputError, LEGACY_AGENT_MEMORY_DIR, openDb, requireText,
-  resolveEvolveStorage, transaction,
+  RM_RETRY_OPTIONS, stripBom, transaction,
 } from './common.js';
-import { contentSha256, KnowledgeReads, validateKnowledgeReads, type KnowledgePriorReuse, type KnowledgeReadsReceipt } from './knowledge-reads.js';
+import { contentSha256, KnowledgeReads, validateKnowledgeReads, type KnowledgeReadsReceipt } from './knowledge-reads.js';
 import { Wiki } from './wiki.js';
 import { appliesToContext } from './wiki-entry.js';
 import { buildWikiPrior, wikiLookupScope, type WikiLookupScope, type WikiPrior } from './workflow-knowledge.js';
 import { workflowName } from './workflow-names.js';
-import { defaultMemoryDbPath, MemoryStore, type ConversationMessage } from './memory.js';
 import {
-  bindWorkflowSkill, readWorkflowLink, readWorkflowMarkdown, workflowBlob, workflowHash, workflowHeader, workflowMeta,
-  workflowPath, workflowRecord, type ArtifactType, type WorkflowSkill, type OutputSlot,
+  bindWorkflowSkill, readWorkflowLink, readWorkflowMarkdown, workflowHash, workflowHeader,
+  workflowRecord,
 } from './workflow-skills.js';
+import { boundedEvidence, buildAndQueueSessionCloseout } from './runtime/closeout-receipt.js';
+import { applySwarmTeamMutation, materializeSwarmController } from './runtime/swarm-coordinator.js';
+import {
+  activeDecision, artifactMetadata, changed, ensureNativeCloseouts, evolveSessionReceipt,
+  expandSlot, findRun, findStep, hasFiles, isDecisionOnlyStep, listEvolveSessionSummaries,
+  MAX_ARTIFACT_BYTES, nativeCloseoutProject, nextAction, nextRunId, readEvolveSessions,
+  readNativeCloseoutJobs, runOutcome, safeFile, sessionEvolveSignals, updateNativeCloseoutJob,
+  workflowDbPath, workflowId,
+  type Artifact, type Assignment, type BoundaryContract, type Mutation, type NativeCloseoutJob,
+  type Publication, type Run, type Session, type SessionAmendment, type SessionGoal,
+  type SessionPolicy, type WorkflowStep,
+} from './runtime/session-queries.js';
 
-type StepStatus = 'pending' | 'running' | 'completed' | 'skipped';
-type RunStatus = 'running' | 'blocked' | 'failed' | 'cancelled' | 'sealed';
-export interface BoundaryContract {
-  in_scope?: string[];
-  out_of_scope?: string[];
-  constraints?: string[];
-  definition_of_done?: string;
-}
-export interface SessionGoal {
-  id: string;
-  goal: string;
-  boundary?: string;
-  done_when?: string;
-  evidence?: string;
-  lifecycle?: string[];
-  status?: string;
-}
-export interface SessionAmendment {
-  id: string;
-  recorded_at: string;
-  previous_objective: string;
-  objective: string;
-  definition_of_done?: string;
-  evidence: string[];
-  reason?: string;
-}
-export interface SessionPolicy {
-  auto_mode?: boolean;
-  goal_mode?: boolean;
-}
-export interface WorkflowStep {
-  id: string;
-  command: string;
-  args: string[];
-  kind?: 'step' | 'decision';
-  retry_max?: number;
-  decision_ref?: string;
-  stage?: string;
-  goal_ref?: string;
-}
-interface Step extends WorkflowStep {
-  status: StepStatus;
-  run_id?: string;
-  decision?: 'proceed' | 'fix' | 'escalate';
-  confidence?: number;
-}
-interface Run {
-  id: string;
-  owner: string;
-  step_id: string;
-  status: RunStatus;
-  revision: number;
-  skill: WorkflowSkill;
-  task: { command: string; args: string[]; goal: string };
-  inputs: string[];
-  input_aliases: Record<string, string>;
-  reads: Record<string, string>;
-  retry_of_run_id?: string;
-  summary?: string;
-  finished_at?: string;
-  verdict?: 'done' | 'done_with_concerns';
-  knowledge_reads?: KnowledgeReadsReceipt;
-  closeout_evidence?: string;
-  wiki_priors?: WikiPrior[];
-  priors_reuse?: KnowledgePriorReuse[];
-  assignments?: Record<string, Assignment>;
-}
-interface Assignment {
-  id: string;
-  role: string;
-  path: string;
-  result?: { summary: string; sha256: string };
-  cancellation?: string;
-}
-interface Artifact extends ArtifactType {
-  id: string;
-  path: string;
-  run_id: string;
-  sha256: string;
-  derived_from: string[];
-  status: 'sealed';
-  wiki_priors?: true;
-}
-interface Session {
-  schema_version: 'evolve-session/1.0';
-  id: string;
-  objective: string;
-  definition_of_done: string;
-  boundary_contract?: BoundaryContract;
-  goals?: SessionGoal[];
-  amendments?: SessionAmendment[];
-  policy?: SessionPolicy;
-  status: 'open' | 'completed';
-  revision: number;
-  created_at: string;
-  completed_at?: string;
-  steps: Step[];
-  runs: Run[];
-  aliases: Record<string, string>;
-  artifacts: Record<string, Artifact>;
-}
-export interface Mutation {
-  actor: string;
-  requestId?: string;
-  revision?: number;
-  runRevision?: number;
-  evidence?: string[];
-  reason?: string;
-}
-interface Publication { artifact: Artifact; bytes: Buffer }
-const maxArtifactBytes = 5 * 1024 * 1024;
-
-export function workflowId(value: unknown, label: string) {
-  const id = requireText(value, label);
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(id) ||
-      /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|constructor|prototype)$/i.test(id)) {
-    throw new InputError('Invalid ' + label + ': ' + id);
-  }
-  return id;
-}
-
-function changed(id: string, expected: number | undefined, actual: number) {
-  if (expected !== undefined && expected !== actual) {
-    throw new InputError('REVISION_CONFLICT ' + id + ': expected ' + expected + ', current ' + actual);
-  }
-}
-
-function findRun(session: Session, runId: string) {
-  const run = session.runs.find(item => item.id === runId);
-  if (!run) throw new InputError('Run not found: ' + runId);
-  return run;
-}
-
-/** 生成 Session 内递增的 Run 编号（run-001 起），兼容历史 run-<uuid> 记录与已有目录。 */
-function nextRunId(session: Session, dirExists: (runId: string) => boolean): string {
-  let max = 0;
-  for (const run of session.runs) {
-    const match = /^run-(\d+)$/.exec(run.id);
-    if (match) {
-      const n = Number(match[1]);
-      if (Number.isSafeInteger(n) && n > max) max = n;
-    }
-  }
-  let next = max + 1;
-  let candidate = `run-${String(next).padStart(3, '0')}`;
-  while (session.runs.some(run => run.id === candidate) || dirExists(candidate)) {
-    next++;
-    candidate = `run-${String(next).padStart(3, '0')}`;
-  }
-  return candidate;
-}
-
-function findStep(session: Session, id: string) {
-  const step = session.steps.find(item => item.id === id);
-  if (!step) throw new InputError('Step not found: ' + id);
-  return step;
-}
-
-function isDecisionOnlyStep(step: Pick<WorkflowStep, 'kind' | 'command' | 'decision_ref'>) {
-  return step.kind === 'decision' || (!step.command && Boolean(step.decision_ref));
-}
-
-function activeDecision(session: Session) {
-  const gated = session.steps.find(step => step.status === 'completed' && step.decision_ref &&
-    (step.decision === undefined || step.decision === 'escalate'));
-  if (gated) return gated;
-  const firstPending = session.steps.find(step => step.status === 'pending');
-  return firstPending && isDecisionOnlyStep(firstPending) ? firstPending : undefined;
-}
-
-function nextAction(session: Session) {
-  const authority = session.policy?.auto_mode ? 'automatic' : 'manual';
-  const active = session.runs.find(run => run.status === 'running' || run.status === 'blocked');
-  const decision = activeDecision(session);
-  if (session.status === 'completed') return { action: 'end', authority };
-  if (active) return { action: active.status === 'running' ? 'execute' : 'recover', run_id: active.id, authority };
-  if (decision) return { action: 'decide', decision_ref: decision.decision_ref, authority };
-  if (session.steps.some(step => step.status === 'pending')) return { action: 'next', authority };
-  return { action: 'complete', authority };
-}
-
-function safeFile(root: string, path: string) {
-  let file = root;
-  for (const part of workflowPath(path).split('/')) {
-    file = join(file, part);
-    const info = lstatSync(file, { throwIfNoEntry: false });
-    if (!info) return;
-    if (info.isSymbolicLink()) throw new InputError('Workflow files must be regular entries: ' + path);
-  }
-  const info = lstatSync(file);
-  if (!info.isFile() || info.size > maxArtifactBytes) throw new InputError('Expected a regular file at most 5 MiB: ' + path);
-  const bytes = readFileSync(file);
-  if (bytes.length > maxArtifactBytes) throw new InputError('Workflow file exceeds 5 MiB: ' + path);
-  return bytes;
-}
-
-function hasFiles(dir: string): boolean {
-  const rootInfo = lstatSync(dir, { throwIfNoEntry: false });
-  if (!rootInfo || !rootInfo.isDirectory()) return Boolean(rootInfo);
-  for (const name of readdirSync(dir)) {
-    const child = join(dir, name);
-    const info = lstatSync(child, { throwIfNoEntry: false });
-    if (!info) continue;
-    if (info.isSymbolicLink() || !info.isDirectory()) return true;
-    if (hasFiles(child)) return true;
-  }
-  return false;
-}
-
-function expandSlot(directory: string, slot: string) {
-  if (!slot.includes('{')) return [slot];
-  const parent = slot.slice(0, slot.lastIndexOf('/'));
-  const dir = join(directory, workflowPath(parent));
-  const info = lstatSync(dir, { throwIfNoEntry: false });
-  if (!info) return [];
-  if (!info.isDirectory()) throw new InputError('Invalid output directory: ' + parent);
-  const pattern = slot.slice(parent.length + 1).split(/(\{[a-zA-Z_]+\})/).map(part =>
-    part.startsWith('{') ? '[A-Za-z0-9_-]+' : part.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('');
-  return readdirSync(dir).filter(path => new RegExp('^' + pattern + '$').test(path)).map(path => parent + '/' + path);
-}
-
-function artifactMetadata(path: string, bytes: Buffer) {
-  const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
-  if (path.endsWith('.json') || path.endsWith('.ndjson')) {
-    const records = path.endsWith('.ndjson') ? text.trim().split(/\r?\n/).map(line => JSON.parse(line)) : [JSON.parse(text)];
-    return workflowMeta(workflowRecord(records[0], 'artifact body')._meta);
-  }
-  return workflowMeta(workflowHeader(text));
-}
-
-export function workflowDbPath(root: string) {
-  return resolveEvolveStorage(root, ['workflow.db'], join(resolve(root), LEGACY_AGENT_MEMORY_DIR, 'workflow.db'));
-}
-
-export function readEvolveSessions(root: string, id?: string): Session[] {
-  const path = workflowDbPath(root);
-  if (!existsSync(path)) return [];
-  const db = openDb(path, true);
-  try {
-    const rows = id ? db.prepare('SELECT body FROM sessions WHERE id = ?').all(id)
-      : db.prepare('SELECT body FROM sessions ORDER BY id').all();
-    return rows.map(row => JSON.parse(String(row.body)) as Session);
-  } finally {
-    db.close();
-  }
-}
-
-/** Run 结局：被重试、失败、阻塞、取消或带顾虑完成均视为非干净结局。 */
-export function runOutcome(session: Session, run: Run): 'clean' | 'non_clean' | 'pending' {
-  if (run.status === 'failed' || run.status === 'blocked' || run.status === 'cancelled' ||
-      run.verdict === 'done_with_concerns' || session.runs.some(other => other.retry_of_run_id === run.id)) {
-    return 'non_clean';
-  }
-  return run.status === 'sealed' ? 'clean' : 'pending';
-}
-
-/** Session 完成后提示自进化的信号，供完成回执与提醒共用。 */
-export function sessionEvolveSignals(session: Session): string[] {
-  const signals: string[] = [];
-  if (session.runs.some(run => Boolean(run.retry_of_run_id))) signals.push('run_retry');
-  if (session.runs.some(run => run.status === 'failed' || run.status === 'blocked' || run.status === 'cancelled')) {
-    signals.push('non_clean_run');
-  }
-  if (session.runs.some(run => run.verdict === 'done_with_concerns')) signals.push('done_with_concerns');
-  if (session.runs.length > 0 && session.runs.every(run => !run.knowledge_reads?.reads.length && !run.knowledge_reads?.searches.length)) {
-    signals.push('empty_knowledge_reads');
-  }
-  return signals;
-}
-
-export function evolveSessionReceipt(session: Session, excludedRunIds: ReadonlySet<string> = new Set()): { schema_version: 'evolve-session-completion/1.0'; id: string; session_id: string; recorded_at: string; messages: ConversationMessage[] } {
-  if (session.status !== 'completed' || !session.completed_at) {
-    throw new InputError('Complete the Evolve Session before harvesting its evidence');
-  }
-  return {
-    schema_version: 'evolve-session-completion/1.0',
-    id: workflowHash(JSON.stringify([session.id, session.created_at, session.completed_at, session.revision])).slice(7),
-    session_id: session.id,
-    recorded_at: session.completed_at,
-    messages: session.runs.filter(run => !excludedRunIds.has(run.id)).flatMap(run => {
-      const timestamp = run.finished_at ?? session.completed_at!;
-      return [
-        { id: run.id + ':outcome', role: 'tool' as const, timestamp,
-          content: [run.task.command + ' ' + run.status, run.summary, run.retry_of_run_id && 'retries ' + run.retry_of_run_id]
-            .filter(Boolean).join('. ') },
-        ...(run.knowledge_reads ? [{ id: run.id + ':knowledge-reads', role: 'tool' as const, timestamp,
-          content: JSON.stringify(run.knowledge_reads) }] : []),
-      ];
-    }),
-  };
-}
-
-export interface NativeCloseoutJob {
-  receipt_id: string;
-  session_id: string;
-  project: string;
-  receipt: ReturnType<typeof evolveSessionReceipt>;
-  state: 'pending' | 'running' | 'failed' | 'done';
-  attempts: number;
-  last_error: string | null;
-  updated_at: string;
-}
-
-function ensureNativeCloseouts(db: ReturnType<typeof openDb>) {
-  db.exec(`CREATE TABLE IF NOT EXISTS native_closeouts (
-    receipt_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, project TEXT NOT NULL,
-    receipt TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','running','failed','done')),
-    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL,
-    FOREIGN KEY(session_id) REFERENCES sessions(id)
-  ) STRICT;`);
-}
-
-export function readNativeCloseoutJobs(root: string, session?: string): NativeCloseoutJob[] {
-  const path = workflowDbPath(root);
-  if (!existsSync(path)) return [];
-  const db = openDb(path, true);
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'native_closeouts'").get()) return [];
-    const rows = session === undefined
-      ? db.prepare('SELECT * FROM native_closeouts ORDER BY updated_at, receipt_id').all()
-      : db.prepare('SELECT * FROM native_closeouts WHERE session_id = ? ORDER BY updated_at, receipt_id').all(session);
-    return rows.map(row => ({ ...row, receipt: JSON.parse(String(row.receipt)) })) as NativeCloseoutJob[];
-  } finally { db.close(); }
-}
-
-/** The completion receipt is immutable; only the processing state changes. */
-export function updateNativeCloseoutJob(root: string, receiptId: string, state: NativeCloseoutJob['state'], error?: string) {
-  const db = openDb(workflowDbPath(root));
-  try {
-    db.prepare(`UPDATE native_closeouts SET state = ?, last_error = ?, updated_at = ?,
-      attempts = attempts + ? WHERE receipt_id = ? AND state != 'done'`)
-      .run(state, error ?? null, new Date().toISOString(), state === 'running' ? 1 : 0, receiptId);
-  } finally { db.close(); }
-}
-
-export function nativeCloseoutProject(root: string): string {
-  return basename(resolve(root));
-}
-
-function boundedEvidence(content: string, max = 12_000): string {
-  return content.length <= max ? content : content.slice(0, max) + '\n[Evidence truncated; inspect the referenced sealed source.]';
-}
-
-/** Freeze only exact-session records; never infer links from topic similarity or global memory. */
-function sessionMemoryEvidence(root: string, session: Session): ConversationMessage[] {
-  const memory = new MemoryStore(defaultMemoryDbPath(root), { readOnly: true });
-  try {
-    const result: ConversationMessage[] = [];
-    for (const type of ['correction', 'verified_fix', 'work_method', 'work_fact', 'error']) {
-      for (const record of memory.list({ session: session.id, type, limit: 40 }).results) {
-        if (!record.sourceMessageIds.length || Date.parse(record.updatedAt) > Date.parse(session.completed_at!)) continue;
-        result.push({
-          id: `memory:${record.id}@${record.version}`, role: 'tool', timestamp: record.updatedAt,
-          content: boundedEvidence(`Unverified episodic record (${record.type}); validate against its sources: ${record.sourceMessageIds.join(', ')}\n${record.content}`, 4000),
-        });
-      }
-    }
-    return result;
-  } finally { memory.close(); }
-}
+export type {
+  Assignment, BoundaryContract, Mutation, NativeCloseoutJob, SessionAmendment, SessionGoal,
+  SessionPolicy, WorkflowStep,
+};
+export {
+  evolveSessionReceipt, nativeCloseoutProject, readEvolveSessions, readNativeCloseoutJobs,
+  runOutcome, sessionEvolveSignals, updateNativeCloseoutJob, workflowDbPath, workflowId,
+};
 
 export class WorkflowStore {
   private readonly db: ReturnType<typeof openDb>;
@@ -384,13 +43,18 @@ export class WorkflowStore {
     const path = workflowDbPath(root);
     mkdirSync(dirname(path), { recursive: true });
     this.db = openDb(path);
-    this.db.exec('PRAGMA foreign_keys = ON');
-    this.db.exec([
-      'CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;',
-      'CREATE TABLE IF NOT EXISTS requests (session TEXT NOT NULL, id TEXT NOT NULL, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY (session, id), FOREIGN KEY (session) REFERENCES sessions(id)) STRICT;',
-      'CREATE TABLE IF NOT EXISTS artifacts (session TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (session, id), FOREIGN KEY (session) REFERENCES sessions(id)) STRICT;',
-    ].join('\n'));
-    ensureNativeCloseouts(this.db);
+    try {
+      this.db.exec('PRAGMA foreign_keys = ON');
+      this.db.exec([
+        'CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;',
+        'CREATE TABLE IF NOT EXISTS requests (session TEXT NOT NULL, id TEXT NOT NULL, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY (session, id), FOREIGN KEY (session) REFERENCES sessions(id)) STRICT;',
+        'CREATE TABLE IF NOT EXISTS artifacts (session TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (session, id), FOREIGN KEY (session) REFERENCES sessions(id)) STRICT;',
+      ].join('\n'));
+      ensureNativeCloseouts(this.db);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   close() { this.db.close(); }
@@ -412,16 +76,7 @@ export class WorkflowStore {
   }
 
   list(filter?: { status?: 'open' | 'completed'; query?: string }) {
-    const query = filter?.query?.trim().toLowerCase();
-    return this.db.prepare('SELECT body FROM sessions ORDER BY id').all().map(row => {
-      const session = JSON.parse(String(row.body)) as Session;
-      return { id: session.id, objective: session.objective, status: session.status,
-        orchestration_revision: session.revision, steps: session.steps,
-        ...(session.goals ? { goals: session.goals } : {}),
-        ...(session.policy ? { policy: session.policy } : {}),
-        continuation: nextAction(session) };
-    }).filter(item => (!filter?.status || item.status === filter.status) &&
-      (!query || item.id.toLowerCase().includes(query) || item.objective.toLowerCase().includes(query)));
+    return listEvolveSessionSummaries(this.db, filter);
   }
 
   private save(session: Session) {
@@ -609,6 +264,7 @@ export class WorkflowStore {
         id: runId, owner: change.actor, step_id: step.id, status: 'running', revision: 0, skill,
         task: { command, args, goal: session.objective },
         inputs: [], input_aliases: {}, reads: {},
+        started_at: new Date().toISOString(),
         ...(step.run_id ? { retry_of_run_id: step.run_id } : {}),
       };
       for (const slot of skill.consumes) {
@@ -677,7 +333,7 @@ export class WorkflowStore {
     }
     const content = Buffer.from(bytes).toString('utf8');
     if (artifact.wiki_priors) {
-      const scopes = workflowRecord(JSON.parse(content), 'session-priors').lookup_scopes;
+      const scopes = workflowRecord(JSON.parse(stripBom(content)), 'session-priors').lookup_scopes;
       const expected = JSON.stringify(wikiLookupScope(scope));
       if (!Array.isArray(scopes) || !scopes.some(item => JSON.stringify(wikiLookupScope(item)) === expected)) {
         throw new InputError('Wiki scope is outside session-priors; use evolve search --mode context in this Run');
@@ -752,7 +408,7 @@ export class WorkflowStore {
     }
     const trace = safeFile(directory, 'knowledge-reads.json');
     if (trace && run.knowledge_reads) errors.push('Select a single Run knowledge receipt source');
-    const knowledge = trace ? validateKnowledgeReads(JSON.parse(trace.toString('utf8'))) : run.knowledge_reads;
+    const knowledge = trace ? validateKnowledgeReads(JSON.parse(stripBom(trace.toString('utf8')))) : run.knowledge_reads;
     if (trace && knowledge?.priors_reuse) errors.push('Run reuse evidence comes from bound artifact reads');
     const receipt = run.priors_reuse?.length
       ? { ...(knowledge ?? new KnowledgeReads().toJSON()), priors_reuse: run.priors_reuse } : knowledge;
@@ -784,13 +440,13 @@ export class WorkflowStore {
         const bytes = generated ?? safeFile(directory, path);
         if (!bytes) continue;
         discovered++;
-        if (bytes.length > maxArtifactBytes) errors.push('Artifact exceeds the size limit: ' + path);
+        if (bytes.length > MAX_ARTIFACT_BYTES) errors.push('Artifact exceeds the size limit: ' + path);
         const meta = artifactMetadata(path, bytes);
         if (meta.kind !== slot.kind || meta.schema !== slot.schema || meta.role !== slot.role || meta.alias !== slot.alias) {
           errors.push('Artifact metadata does not match the Skill contract: ' + path);
         }
         if (workflowName(run.task.command).startsWith('ew-odyssey-') && path === 'outputs/session.json' &&
-            workflowRecord(JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')), 'Odyssey checkpoint').current_state !== 'END') {
+            workflowRecord(JSON.parse(stripBom(bytes.toString('utf8'))), 'Odyssey checkpoint').current_state !== 'END') {
           errors.push('Finish the Odyssey domain checkpoint before sealing');
         }
         const artifact: Artifact = { ...meta, id: 'art-' + randomUUID(), path, run_id: run.id,
@@ -860,7 +516,7 @@ export class WorkflowStore {
     if (status === 'cancelled' && !packet.knowledge_reads) {
       const dir = this.runDir(id, runId);
       if (existsSync(dir) && !hasFiles(dir)) {
-        rmSync(dir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
       }
     }
     return packet;
@@ -896,6 +552,7 @@ export class WorkflowStore {
           for (let i = targetIdx; i <= decisionIdx; i++) {
             session.steps[i].status = 'pending';
             delete session.steps[i].decision;
+            delete session.steps[i].confidence;
           }
         } else {
           if (isDecisionOnlyStep(step)) {
@@ -903,6 +560,7 @@ export class WorkflowStore {
           }
           step.status = 'pending';
           delete step.decision;
+          delete step.confidence;
         }
       }
       return { decision_ref: decisionId, verdict, summary, ...(options?.confidence !== undefined ? { confidence: options.confidence } : {}) };
@@ -911,118 +569,15 @@ export class WorkflowStore {
 
   completeSession(id: string, change: Mutation, project = nativeCloseoutProject(this.root)) {
     project = requireText(project, 'source project ID');
-    return this.mutate(id, 'session.complete', change, { project }, session => {
-      if (!session.steps.length || nextAction(session).action !== 'complete') throw new InputError('Resolve pending workflow steps and decisions');
-      session.status = 'completed';
-      session.completed_at = new Date().toISOString();
-      // Respect an explicitly read-only retrospective in the frozen receipt, not just in agent prose.
-      const excludedRunIds = new Set(session.runs
-        .filter(run => run.skill.skill_id === 'ew-retrospective' && run.task.args.includes('--no-route'))
-        .map(run => run.id));
-      const readSealed = (artifact: Artifact) => {
-        const row = this.db.prepare('SELECT body FROM artifacts WHERE session = ? AND id = ?').get(id, artifact.id);
-        if (!row?.body || !(row.body instanceof Uint8Array)) return;
-        const bytes = Buffer.from(row.body);
-        if (workflowHash(bytes) !== artifact.sha256) throw new InputError('Sealed evidence hash mismatch: ' + artifact.id);
-        return bytes;
-      };
-      for (const artifact of Object.values(session.artifacts)) {
-        if (artifact.kind !== 'retrospective' || artifact.schema !== 'retrospective/1.0' || !/\.json$/i.test(artifact.path)) continue;
-        const bytes = readSealed(artifact);
-        if (!bytes) continue;
-        const retrospective = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')) as { routing_skipped?: unknown };
-        if (retrospective.routing_skipped === true) excludedRunIds.add(artifact.run_id);
-      }
-      const completion = evolveSessionReceipt({ ...session, revision: session.revision + 1 }, excludedRunIds);
-      const timestamp = session.completed_at;
-      // A standalone no-route retrospective produces a valid empty closeout receipt.
-      const onlyExcludedRuns = session.runs.length > 0 && session.runs.every(run => excludedRunIds.has(run.id));
-      const evidence: ConversationMessage[] = onlyExcludedRuns ? [] : [
-        { id: 'session:objective', role: 'user', timestamp,
-          content: boundedEvidence(JSON.stringify({ objective: session.objective, definition_of_done: session.definition_of_done,
-            boundary_contract: session.boundary_contract, goals: session.goals, amendments: session.amendments,
-            decisions: session.steps.filter(step => step.decision).map(step => ({
-              id: step.id, decision: step.decision, confidence: step.confidence,
-            })) })) },
-        ...session.runs.filter(run => run.closeout_evidence && !excludedRunIds.has(run.id)).map(run => ({
-          id: run.id + ':sealed-report', role: 'tool' as const, timestamp: run.finished_at ?? timestamp,
-          content: run.closeout_evidence!,
-        })),
-        ...sessionMemoryEvidence(this.root, session),
-      ];
-      // Reuse sealed outputs, never read mutable worktree files during closeout.
-      let remaining = 72_000;
-      for (const artifact of Object.values(session.artifacts)) {
-        if (remaining <= 0 || excludedRunIds.has(artifact.run_id) || artifact.wiki_priors || !/\.(md|json|txt)$/i.test(artifact.path)) continue;
-        const bytes = readSealed(artifact);
-        if (!bytes) continue;
-        const content = boundedEvidence(bytes.toString('utf8'), Math.min(12_000, remaining));
-        remaining -= content.length;
-        evidence.push({ id: artifact.id, role: 'tool', timestamp,
-          content: `Sealed artifact ${artifact.path}; SHA ${artifact.sha256}\n${content}` });
-      }
-      const requests = this.db.prepare('SELECT id, receipt FROM requests WHERE session = ? ORDER BY id').all(id);
-      for (const request of onlyExcludedRuns ? [] : requests) {
-        const record = JSON.parse(String(request.receipt));
-        if (record.receipt?.action === 'run.decide' || record.receipt?.action === 'session.amend') {
-          evidence.push({ id: `decision:${request.id}`, role: 'tool', timestamp: record.receipt.recorded_at,
-            content: boundedEvidence(JSON.stringify({ verdict: record.verdict, summary: record.summary,
-              reason: record.receipt.reason, evidence: record.receipt.evidence }), 4000) });
-        }
-      }
-      completion.messages.push(...evidence);
-      this.db.prepare(`INSERT INTO native_closeouts (receipt_id, session_id, project, receipt, state, updated_at)
-        VALUES (?, ?, ?, ?, 'pending', ?)`).run(completion.id, id, project, JSON.stringify(completion), timestamp);
-      const evolveSignals = sessionEvolveSignals(session);
-      const closeoutCommand = `evolve kb harvest session ${session.id} --project ${JSON.stringify(project)}`;
-      const reviewCommand = `evolve session review ${session.id}`;
-      return {
-        status: session.status,
-        completed_at: session.completed_at,
-        completion_id: completion.id,
-        closeout_state: 'pending' as const,
-        closeout_project: project,
-        closeout_command: closeoutCommand,
-        evolve_reminder: evolveSignals.length > 0,
-        ...(evolveSignals.length > 0 ? { evolve_signals: evolveSignals, review_command: reviewCommand } : {}),
-        recommended_actions: [
-          `evolve kb closeouts ${session.id}`,
-          ...(evolveSignals.length > 0 ? [reviewCommand] : []),
-        ],
-      };
-    });
+    return this.mutate(id, 'session.complete', change, { project }, session =>
+      buildAndQueueSessionCloseout(this.db, this.root, session, project),
+    );
   }
 
   team(id: string, runId: string, action: 'assign' | 'report' | 'cancel', assignment: Assignment, change: Mutation) {
-    return this.mutate(id, 'team.' + action, change, { runId, assignment }, session => {
-      const run = findRun(session, runId);
-      if (workflowName(run.skill.skill_id) !== 'ew-swarm' || run.status !== 'running') throw new InputError('Select a running Swarm Run');
-      if (action !== 'report' && run.owner !== change.actor) throw new InputError('Use the Swarm coordinator identity');
-      const taskId = workflowId(assignment.id, 'assignment ID');
-      const roster = run.assignments ??= {};
-      if (action === 'assign') {
-        if (Object.hasOwn(roster, taskId)) throw new InputError('Assignment already exists: ' + taskId);
-        workflowPath(assignment.path, '.json');
-        if (!assignment.path.startsWith('outputs/') && !assignment.path.startsWith('work/team/scores/')) {
-          throw new InputError('Assignment output belongs under outputs/ or work/team/scores/');
-        }
-        if (Object.values(roster).some(item => item.path === assignment.path && !item.cancellation)) throw new InputError('Another assignment owns this output');
-        roster[taskId] = assignment;
-      } else {
-        const task = roster[taskId];
-        if (!Object.hasOwn(roster, taskId) || task.result || task.cancellation) throw new InputError('Select an outstanding assignment');
-        if (action === 'cancel') {
-          task.cancellation = requireText(change.reason, 'assignment cancellation reason');
-        } else {
-          if (task.role !== change.actor) throw new InputError('Use the assigned worker identity');
-          const bytes = safeFile(this.runDir(id, runId), task.path);
-          if (!bytes) throw new InputError('Assignment artifact is required: ' + task.path);
-          JSON.parse(bytes.toString('utf8'));
-          task.result = { summary: requireText(assignment.result?.summary, 'assignment summary'), sha256: workflowHash(bytes) };
-        }
-      }
-      return { run_id: run.id, assignment: roster[taskId] };
-    });
+    return this.mutate(id, 'team.' + action, change, { runId, assignment }, session =>
+      applySwarmTeamMutation(session, runId, this.runDir(id, runId), action, assignment, change),
+    );
   }
 
   teamList(id: string, runId: string) {
@@ -1030,19 +585,7 @@ export class WorkflowStore {
   }
 
   swarmController(id: string, runId: string) {
-    const run = this.brief(id, runId);
-    if (workflowName(run.skill_ref.skill_id) !== 'ew-swarm' || run.status !== 'running') throw new InputError('Select a running Swarm Run');
-    const work = join(run.run_dir, 'work');
-    const target = join(work, 'controller');
-    mkdirSync(target, { recursive: true });
-    for (const source of ['scripts/aco.py', 'scripts/pheromone.py', 'scripts/scoring.py', 'specs/swarm-config-template.json']) {
-      const bytes = workflowBlob(this.root, run.skill_ref.commit, run.skill_ref.package_path + '/' + source);
-      const name = source.split('/').at(-1)!;
-      const existing = safeFile(run.run_dir, 'work/controller/' + name);
-      if (existing && !existing.equals(bytes)) throw new InputError('Controller file changed: ' + name);
-      if (!existing) writeFileSync(join(target, name), bytes, { flag: 'wx' });
-    }
-    return { controller_dir: target, script: join(target, 'aco.py'), config_template: join(target, 'swarm-config-template.json') };
+    return materializeSwarmController(this.root, this.brief(id, runId));
   }
 
   recordKnowledge(id: string, runId: string, update: (trace: KnowledgeReads, pin: (prior: Omit<WikiPrior, 'content_sha256'>) => void) => void) {
@@ -1063,7 +606,7 @@ export class WorkflowStore {
           snapshots.push({ ...prior, content_sha256: hash });
         }
       });
-      if (run.wiki_priors && Buffer.byteLength(JSON.stringify(run.wiki_priors)) > maxArtifactBytes) {
+      if (run.wiki_priors && Buffer.byteLength(JSON.stringify(run.wiki_priors)) > MAX_ARTIFACT_BYTES) {
         throw new InputError('Wiki snapshot exceeds the Run artifact size limit');
       }
       run.knowledge_reads = trace.toJSON();

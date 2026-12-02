@@ -1,7 +1,7 @@
 import { evolvePath, InputError } from './common.js';
 import { harvestCompletion, readHarvest } from './closeout.js';
 import { tryMemoryFileLock, releaseMemoryFileLock } from './memory-file-lock.js';
-import { readNativeCloseoutJobs, updateNativeCloseoutJob, type NativeCloseoutJob } from './workflow-runtime.js';
+import { readNativeCloseoutJobs, updateNativeCloseoutJob, type NativeCloseoutJob } from './runtime/session-queries.js';
 import { Wiki } from './wiki.js';
 import type { LlmClient } from './upstream/llm.js';
 

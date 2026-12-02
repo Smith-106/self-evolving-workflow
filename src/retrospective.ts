@@ -9,7 +9,7 @@ import type { LlmClient } from './upstream/llm.js';
 import { readCompletionTranscriptRefs, readTranscriptSnapshots } from './transcript-evidence.js';
 import type { Wiki } from './wiki.js';
 import { formatKnowledgeReadsMessage, validateKnowledgeReads, type KnowledgeReadsReceipt } from './knowledge-reads.js';
-import { readEvolveSessions } from './workflow-runtime.js';
+import { readEvolveSessions } from './runtime/session-queries.js';
 
 export interface SkillSignal {
   id: string;

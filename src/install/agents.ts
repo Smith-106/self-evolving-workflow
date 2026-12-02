@@ -1,0 +1,248 @@
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import { InputError, RM_RETRY_OPTIONS, sha256Hex, stripBom } from '../common.js';
+import { stageAndSyncDirectory, updateSkillRecord, validateInstallDirectory } from './fs-sync.js';
+import {
+  agentsSource,
+  bundlePackageVersion,
+  shippedAgents,
+  type InstallHost,
+  type InstallSkillsOptions,
+  type InstallTarget,
+  type InstalledSkillRecord,
+  type SkillInstallStatus,
+  type TargetManifestRecord,
+} from './targets.js';
+
+export function agentFileExtension(host: InstallHost | undefined): '.toml' | '.md' {
+  return host === 'codex' ? '.toml' : '.md';
+}
+
+export function escapeTomlString(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
+export function escapeTomlMultilineString(value: string): string {
+  // TOML 基本多行字符串按反斜杠转义：必须先转义反斜杠，再转义连续双引号及裸 CR。
+  return value
+    .replace(/\r\n/g, '\n')
+    .trim()
+    .replace(/\\/g, '\\\\')
+    .replace(/\r/g, '\\r')
+    .replace(/"""/g, '\\"""');
+}
+
+export function parseAgentMarkdown(raw: string, sourceLabel = 'agent markdown') {
+  const text = stripBom(raw);
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  let frontmatter: Record<string, unknown> = {};
+  let body = text;
+  if (match) {
+    body = text.slice(match[0].length);
+    let parsed: unknown;
+    try {
+      parsed = parseYaml(match[1]);
+    } catch (error) {
+      throw new InputError(
+        `Invalid YAML frontmatter in ${sourceLabel}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`,
+        { cause: error },
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new InputError(`Expected mapping YAML frontmatter in ${sourceLabel}`);
+    }
+    frontmatter = parsed as Record<string, unknown>;
+  }
+  const rawTools = frontmatter['allowed-tools'] ?? frontmatter.tools;
+  const tools = Array.isArray(rawTools)
+    ? rawTools.map(item => String(item).trim()).filter(Boolean)
+    : typeof rawTools === 'string'
+      ? rawTools.split(',').map(item => item.trim()).filter(Boolean)
+      : [];
+  return { frontmatter, tools, body };
+}
+
+export function renderAgentForHost(name: string, host: InstallHost | undefined) {
+  const sourcePath = join(agentsSource, `${name}.md`);
+  const raw = readFileSync(sourcePath, 'utf8');
+  const { frontmatter, tools, body } = parseAgentMarkdown(raw, sourcePath);
+  const rawVersion = frontmatter.version;
+  const version = typeof rawVersion === 'string' && rawVersion.trim()
+    ? rawVersion.trim()
+    : typeof rawVersion === 'number'
+      ? String(rawVersion)
+      : bundlePackageVersion();
+
+  if (host === 'codex') {
+    const codexName = (typeof frontmatter.name === 'string' && frontmatter.name.trim() ? frontmatter.name.trim() : name)
+      .replace(/[-\s]+/g, '_')
+      .toLowerCase();
+    const description = typeof frontmatter.description === 'string' ? frontmatter.description.trim() : '';
+    const hasWriteTool = tools.some(tool => /^(?:write|edit|notebookedit|write_file|edit_file)$/i.test(tool));
+    const sandboxMode = hasWriteTool ? 'workspace-write' : 'read-only';
+    const normalizedBody = escapeTomlMultilineString(body);
+    const content = [
+      `name = "${escapeTomlString(codexName)}"`,
+      `description = "${escapeTomlString(description)}"`,
+      `sandbox_mode = "${sandboxMode}"`,
+      '',
+      'developer_instructions = """',
+      normalizedBody,
+      '"""',
+      '',
+    ].join('\n');
+    return { fileName: `${name}.toml`, content, version, sha256: sha256Hex(content) };
+  }
+
+  return { fileName: `${name}.md`, content: raw, version, sha256: sha256Hex(raw) };
+}
+
+export function installAgentsToTarget(
+  target: InstallTarget,
+  installBase: string,
+  existingAgents: Record<string, InstalledSkillRecord>,
+  now: string,
+  options: InstallSkillsOptions,
+) {
+  const agents = shippedAgents();
+  const agentsDir = target.agentsDir;
+  const agentRecords: Record<string, InstalledSkillRecord> = { ...existingAgents };
+  const installed: string[] = [];
+  const upgraded: string[] = [];
+  const kept: string[] = [];
+  const pruned: string[] = [];
+
+  if (!agents.length) {
+    return { agents, agents_dir: agentsDir, installed, upgraded, kept, pruned, records: agentRecords };
+  }
+
+  if (resolve(agentsDir) === resolve(agentsSource)) {
+    for (const name of agents) {
+      const rendered = renderAgentForHost(name, target.host);
+      kept.push(name);
+      updateSkillRecord(agentRecords, name, rendered.version, rendered.sha256, now);
+    }
+    return { agents, agents_dir: agentsDir, installed, upgraded, kept, pruned, records: agentRecords };
+  }
+
+  validateInstallDirectory(installBase, agentsDir, 'Agents');
+  mkdirSync(agentsDir, { recursive: true });
+
+  for (const name of agents) {
+    const rendered = renderAgentForHost(name, target.host);
+    const dest = join(agentsDir, rendered.fileName);
+    const destInfo = lstatSync(dest, { throwIfNoEntry: false });
+
+    if (destInfo?.isSymbolicLink()) throw new InputError('Use a regular agent file: ' + dest);
+    if (destInfo && !destInfo.isFile()) throw new InputError('Existing agent path is not a regular file: ' + dest);
+
+    const exists = Boolean(destInfo);
+    const currentDiskHash = destInfo?.isFile() ? sha256Hex(readFileSync(dest)) : undefined;
+    const isSameContent = Boolean(currentDiskHash && currentDiskHash === rendered.sha256);
+    const shouldReplace = exists && (options.force || (options.upgrade && !isSameContent));
+
+    if (!exists || shouldReplace) {
+      stageAndSyncDirectory({
+        parentDir: agentsDir,
+        stagePrefix: '.evolve-agent-install-',
+        itemName: rendered.fileName,
+        dest,
+        exists,
+        prepareStaged: staged => writeFileSync(staged, rendered.content, 'utf8'),
+      });
+      if (exists) upgraded.push(name);
+      else installed.push(name);
+      updateSkillRecord(agentRecords, name, rendered.version, rendered.sha256, now);
+    } else {
+      kept.push(name);
+      if (!agentRecords[name]) {
+        updateSkillRecord(agentRecords, name, rendered.version, currentDiskHash!, now);
+      }
+    }
+  }
+
+  if (options.prune) {
+    const shippedAgentSet = new Set(agents);
+    const ext = agentFileExtension(target.host);
+    for (const name of Object.keys(agentRecords).filter(item => !shippedAgentSet.has(item)).sort()) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.endsWith('.')) {
+        throw new InputError('Invalid Agent name in install manifest: ' + name);
+      }
+      const dest = resolve(agentsDir, `${name}${ext}`);
+      const info = lstatSync(dest, { throwIfNoEntry: false });
+      if (info && !info.isSymbolicLink() && info.isFile()) {
+        rmSync(dest, { force: true, ...RM_RETRY_OPTIONS });
+        pruned.push(name);
+      }
+      delete agentRecords[name];
+    }
+  }
+
+  return { agents, agents_dir: agentsDir, installed, upgraded, kept, pruned, records: agentRecords };
+}
+
+export function targetAgentStatuses(target: InstallTarget, record: TargetManifestRecord | undefined): SkillInstallStatus[] {
+  const shipped = shippedAgents();
+  const shippedSet = new Set(shipped);
+  const trackedAgents = record?.agents ?? {};
+  const ext = agentFileExtension(target.host);
+  const names = [...new Set([...shipped, ...Object.keys(trackedAgents)])].sort();
+  return names.flatMap((name): SkillInstallStatus[] => {
+    const dest = join(target.agentsDir, `${name}${ext}`);
+    const onDisk = existsSync(dest);
+    const tracked = trackedAgents[name];
+    if (!shippedSet.has(name)) {
+      if (!onDisk && !tracked) return [];
+      return [{ name, status: 'retired' as const, on_disk: onDisk, tracked_in_manifest: Boolean(tracked) }];
+    }
+    const rendered = renderAgentForHost(name, target.host);
+    if (!onDisk) {
+      return [{
+        name,
+        status: 'not_installed' as const,
+        on_disk: false,
+        tracked_in_manifest: Boolean(tracked),
+        bundle_version: rendered.version,
+        bundle_sha256: rendered.sha256,
+      }];
+    }
+    const diskHash = sha256Hex(readFileSync(dest));
+    const status = diskHash === rendered.sha256 ? ('up_to_date' as const) : ('outdated' as const);
+    return [{
+      name,
+      status,
+      on_disk: true,
+      tracked_in_manifest: Boolean(tracked),
+      installed_version: tracked?.version ?? rendered.version,
+      bundle_version: rendered.version,
+      installed_sha256: diskHash,
+      bundle_sha256: rendered.sha256,
+    }];
+  });
+}
+
+export function hasEvolveAgentFiles(agentsDir: string, host: InstallHost | undefined): boolean {
+  if (!existsSync(agentsDir)) return false;
+  const ext = agentFileExtension(host);
+  for (const name of shippedAgents()) {
+    if (existsSync(join(agentsDir, `${name}${ext}`))) return true;
+  }
+  return false;
+}
+
+export function summarizeAgentResults(
+  targets: Array<{ agents: { names: string[]; installed: string[]; upgraded: string[]; kept: string[]; pruned: string[] } }>,
+) {
+  return {
+    names: targets[0]?.agents.names ?? [],
+    installed: [...new Set(targets.flatMap(item => item.agents.installed))],
+    upgraded: [...new Set(targets.flatMap(item => item.agents.upgraded))],
+    kept: [...new Set(targets.flatMap(item => item.agents.kept))],
+    pruned: [...new Set(targets.flatMap(item => item.agents.pruned))],
+  };
+}
