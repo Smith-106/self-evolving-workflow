@@ -12,17 +12,13 @@ import { buildAnalysisPrompt, buildAnalysisSystemPrompt, buildGenerateFromAnalys
 import { pageRelPath, slugify } from './upstream/slug.js';
 import { loadTemplate } from './upstream/template.js';
 import { proposeWikiChange } from './wiki-change.js';
-import { readWikiPages, structuralPages, type Wiki } from './wiki.js';
+import { readWikiPages, structuralPages, type WikiIndexTarget, type WikiIngestOptions } from './wiki-pages.js';
 
-export interface WikiIngestOptions {
-  llm: LlmClient;
-  mode?: 'two-stage' | 'single-stage';
-  propose?: boolean;
-}
+export type { WikiIngestOptions };
 
 const inProgress = new Set<string>();
 
-export async function ingestWiki(wiki: Wiki, source: string, options: WikiIngestOptions) {
+export async function ingestWiki(wiki: WikiIndexTarget, source: string, options: WikiIngestOptions) {
   const sourceName = basename(source);
   if (!['.md', '.markdown', '.txt'].includes(extname(sourceName).toLowerCase())) {
     throw new InputError('Wiki ingest supports Markdown and plain text sources');

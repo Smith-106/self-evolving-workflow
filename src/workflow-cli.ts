@@ -3,25 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { CodeGraph } from './code.js';
 import { InputError, NotFoundError, requireText } from './common.js';
-import { knowledgeHelp, knowledgeOptions, runKnowledgeCli } from './knowledge-cli.js';
-import {
-  AgentManager,
-  agentIdentifier,
-  type AgentMode,
-  type AgentSessionStatus,
-  type WorktreeSpec,
-} from './orchestrator.js';
-import { WorkflowStore, workflowId, type Mutation, type WorkflowStep } from './workflow-runtime.js';
-import { memoryModelSettings } from './memory-config.js';
-import { startMemoryHookWorker } from './memory-hook-jobs.js';
-import { bindWorkflowSkill, commandNames, discoverWorkflowCommands, validateWorkflowSkill } from './workflow-skills.js';
-import { wikiLookupScope } from './workflow-knowledge.js';
-import {
-  bundlePackageVersion, exportPlugins, installPlugins, installSkills, installStatus, installWorkflow,
-  pluginStatus, syncProjectSkills, updateWorkflow, workflowDocument, workflowDocuments,
-} from './workflow-install.js';
+import { knowledgeHelp, knowledgeOptions, readCliPackageVersion } from './cli/options.js';
+import type { AgentMode, AgentSessionStatus, WorktreeSpec } from './orchestrator.js';
+import type { Mutation, WorkflowStep } from './workflow-runtime.js';
 
 const string = { type: 'string' } as const;
 const strings = { type: 'string', multiple: true } as const;
@@ -37,9 +22,9 @@ const options = {
   to: string, tool: string, role: string, mode: string, model: string, cd: string, 'prompt-file': string, path: string,
   worktree: string, isolate: bool, 'keep-worktree': bool, 'remove-worktree': bool, 'agent-session': string,
   stream: bool, timeout: string, force: bool, 'delete-branch': bool, branch: string, 'base-ref': string,
-  project: string, global: bool, apply: bool, 'knowhow-only': bool,
+  project: string, global: bool, apply: bool,
   scope: string, host: string, skill: strings, yes: bool, upgrade: bool, prune: bool, plugin: bool,
-  all: bool,
+  all: bool, 'working-tree': bool,
 } as const;
 
 const usage = [
@@ -56,7 +41,7 @@ const usage = [
   'evolve update [<package>...] [--plugin] [--scope project|user] [--host codex|claude|agy|all] [--force]',
   'evolve skill install|upgrade|update|sync [<package>...] [--plugin] [--scope project|user] [--host codex|claude|agy|all] [--path <dir>] [--yes]',
   'evolve skill status [--plugin] [--scope project|user] [--host codex|claude|agy|all]',
-  'evolve skill validate|workflows [show <id>]',
+  'evolve skill validate|workflows [show <id>] [--working-tree]',
   'evolve history collect|list|search|show [options]',
   'evolve agent exec <prompt> --to codex|agy|claude --mode analysis|write [--worktree <name> | --isolate] [--agent-session <id>] [--stream]',
   'evolve agent providers|list|get|create|send|delete|worktree [options]',
@@ -97,10 +82,21 @@ const agentHelp = [
 const knowledgeCommands = new Set(['code', 'kb', 'search', 'history']);
 const skillEvolutionActions = new Set(['review', 'draft', 'replay', 'apply', 'rollback', 'retire', 'learnings', 'design']);
 
-function needsWasmCodeGraph(group: string | undefined, action: string | undefined, values: Record<string, unknown>): boolean {
+async function needsWasmCodeGraph(group: string | undefined, action: string | undefined, values: Record<string, unknown>): Promise<boolean> {
   if (values.help) return false;
   if (group === 'code') return action === 'build' || action === 'sync';
+  const isSearch = group === 'search';
+  const isSessionOpen = group === 'session' && (action === 'open' || action === 'create');
+  if (!isSearch && !isSessionOpen) return false;
   const root = resolve(typeof values.root === 'string' ? values.root : '.');
+  if (isSessionOpen && !existsSync(join(root, '.git'))) return false;
+  if (isSearch) {
+    const scope = typeof values.scope === 'string' ? values.scope : (values.global ? 'global' : 'local');
+    if (scope === 'global') return false;
+    const from = typeof values.from === 'string' ? values.from.split(',').map(item => item.trim()) : ['all'];
+    if (!from.some(item => item === 'code' || item === 'all')) return false;
+  }
+  const { CodeGraph } = await import('./code.js');
   const ready = () => {
     try {
       return CodeGraph.hasReadyIndex(root);
@@ -115,18 +111,8 @@ function needsWasmCodeGraph(group: string | undefined, action: string | undefine
       return false;
     }
   };
-  if (group === 'search') {
-    const scope = typeof values.scope === 'string' ? values.scope : (values.global ? 'global' : 'local');
-    if (scope === 'global') return false;
-    const from = typeof values.from === 'string' ? values.from.split(',').map(item => item.trim()) : ['all'];
-    if (!from.some(item => item === 'code' || item === 'all')) return false;
-    // 已有活跃锁占用或达到自动构建阈值时跳过 --liftoff-only 子进程重启。
-    return !ready() && !skipsAutoBuild();
-  }
-  if (group === 'session' && (action === 'open' || action === 'create')) {
-    return existsSync(join(root, '.git')) && !ready() && !skipsAutoBuild();
-  }
-  return false;
+  // 已有活跃锁占用或达到自动构建阈值时跳过 --liftoff-only 子进程重启。
+  return !ready() && !skipsAutoBuild();
 }
 
 function relaunchWithLiftoffIfNeeded(argv: string[]): void {
@@ -141,26 +127,31 @@ function relaunchWithLiftoffIfNeeded(argv: string[]): void {
     env: { ...process.env, EVOLVE_WASM_RELAUNCHED: '1' },
     windowsHide: true,
   });
-  if (result.error) return;
+  if (result.error) {
+    console.warn(`Liftoff relaunch skipped (${result.error.message}); continuing in current runtime.`);
+    return;
+  }
   process.exit(result.status ?? (result.signal ? 1 : 0));
 }
 
 async function main(argv: string[]) {
   if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-V')) {
-    process.stdout.write(bundlePackageVersion() + '\n');
+    process.stdout.write(readCliPackageVersion() + '\n');
     return;
   }
   // 路由保留选项及参数顺序，具体命令仍使用各自的严格参数定义。
   const { positionals: [group, action], values } = parseArgs({
     args: argv, options: { ...knowledgeOptions, ...options }, allowPositionals: true, strict: false, tokens: true,
   });
-  if (needsWasmCodeGraph(group, action, values as Record<string, unknown>)) {
+  if (await needsWasmCodeGraph(group, action, values as Record<string, unknown>)) {
     relaunchWithLiftoffIfNeeded(argv);
   }
   if (knowledgeCommands.has(group) || (group === 'session' && action === 'review')) {
+    const { runKnowledgeCli } = await import('./knowledge-cli.js');
     return runKnowledgeCli(argv, 'evolve');
   }
   if (group === 'skill' && skillEvolutionActions.has(action)) {
+    const { runKnowledgeCli } = await import('./knowledge-cli.js');
     return runKnowledgeCli(argv, 'evolve');
   }
   return runWorkflowCli(argv);
@@ -178,9 +169,10 @@ function select<T extends string>(value: string | undefined, choices: readonly T
   throw new InputError(label + ' must be one of: ' + choices.join(', '));
 }
 
-function withRunContext(root: string, prompt: string, session?: string, run?: string): string {
+async function withRunContext(root: string, prompt: string, session?: string, run?: string): Promise<string> {
   if ((session === undefined) !== (run === undefined)) throw new InputError('Supply both Session and Run identifiers');
   if (!session || !run) return prompt;
+  const { WorkflowStore, workflowId } = await import('./workflow-runtime.js');
   const sessionId = workflowId(session, 'Session ID');
   const runId = workflowId(run, 'Run ID');
   const store = new WorkflowStore(root);
@@ -218,10 +210,11 @@ async function delegate(root: string, values: {
   worktree?: string; isolate?: boolean; 'keep-worktree'?: boolean; 'agent-session'?: string;
   stream?: boolean; timeout?: string; branch?: string; 'base-ref'?: string;
 }, args: string[]) {
+  const { AgentManager } = await import('./orchestrator.js');
   const provider = values.to ?? values.tool ?? 'codex';
   const mode = select(values.mode ?? 'analysis', ['analysis', 'write'] as const, 'mode') as AgentMode;
   const cwd = resolve(root, values.cd ?? '.');
-  const prompt = withRunContext(root, resolvePromptText(cwd, values['prompt-file'], args), values.session, values.run);
+  const prompt = await withRunContext(root, resolvePromptText(cwd, values['prompt-file'], args), values.session, values.run);
   const worktree = buildWorktreeSpec(values);
   const timeoutMs = revision(values.timeout);
   const stream = Boolean(values.stream);
@@ -261,6 +254,7 @@ async function runAgentCommand(root: string, action: string | undefined, args: s
   'remove-worktree'?: boolean; stream?: boolean; timeout?: string; status?: string;
   force?: boolean; 'delete-branch'?: boolean; branch?: string; 'base-ref'?: string;
 }, print: (value: unknown) => void) {
+  const { AgentManager, agentIdentifier } = await import('./orchestrator.js');
   const manager = new AgentManager({ root });
   try {
     if (action === 'providers') {
@@ -290,7 +284,7 @@ async function runAgentCommand(root: string, action: string | undefined, args: s
       const provider = values.to ?? values.tool ?? 'codex';
       const mode = select(values.mode ?? 'analysis', ['analysis', 'write'] as const, 'mode') as AgentMode;
       const cwd = resolve(root, values.cd ?? '.');
-      const prompt = withRunContext(root, resolvePromptText(cwd, values['prompt-file'], args), values.session, values.run);
+      const prompt = await withRunContext(root, resolvePromptText(cwd, values['prompt-file'], args), values.session, values.run);
       const worktree = buildWorktreeSpec(values);
       const timeoutMs = revision(values.timeout);
       const stream = Boolean(values.stream);
@@ -387,6 +381,7 @@ async function runWorkflowCli(argv: string[]) {
   const root = resolve(values.root ?? '.');
   const print = (value: unknown) => process.stdout.write(JSON.stringify(value, null, 2) + '\n');
   if (group === 'skill' && action === 'workflows') {
+    const { workflowDocument, workflowDocuments } = await import('./workflow-install.js');
     if (!args.length) return print(workflowDocuments(root));
     if (args[0] === 'show' && args.length === 2) {
       process.stdout.write(workflowDocument(args[1], root));
@@ -401,6 +396,7 @@ async function runWorkflowCli(argv: string[]) {
   };
   if (group === 'update') {
     if (values.path) throw new InputError('--path is only supported with skill install --plugin');
+    const { updateWorkflow } = await import('./workflow-install.js');
     const skill = [...(values.skill ?? []), ...(action ? [action] : []), ...args];
     return print(updateWorkflow(root, {
       scope: installScope(),
@@ -413,6 +409,7 @@ async function runWorkflowCli(argv: string[]) {
   if (group === 'skill') {
     if (action === 'update') {
       if (values.path) throw new InputError('--path is only supported with skill install --plugin');
+      const { updateWorkflow } = await import('./workflow-install.js');
       const skill = [...(values.skill ?? []), ...args];
       return print(updateWorkflow(root, {
         scope: installScope(),
@@ -423,6 +420,7 @@ async function runWorkflowCli(argv: string[]) {
       }));
     }
     if (action === 'install' || action === 'upgrade') {
+      const { exportPlugins, installPlugins, installSkills, installWorkflow } = await import('./workflow-install.js');
       const upgrade = action === 'upgrade' || Boolean(values.upgrade);
       if (values.plugin) {
         const skill = [...(values.skill ?? []), ...args];
@@ -445,6 +443,7 @@ async function runWorkflowCli(argv: string[]) {
       }));
     }
     if (action === 'sync') {
+      const { syncProjectSkills } = await import('./workflow-install.js');
       return print(syncProjectSkills(root, {
         scope: installScope(),
         host: values.host,
@@ -453,17 +452,27 @@ async function runWorkflowCli(argv: string[]) {
       }));
     }
     if (action === 'status' && !args.length) {
+      const { installStatus, pluginStatus } = await import('./workflow-install.js');
       return print(values.plugin
         ? pluginStatus(root, { scope: installScope(), host: values.host })
         : installStatus(root, { scope: installScope(), host: values.host }));
     }
     if (action === 'validate') {
+      const {
+        discoverWorkflowCommands,
+        scanWorkingTreeSkillDrift,
+        validateWorkflowSkill,
+        workflowHead,
+      } = await import('./workflow-skills.js');
+      const workingTree = Boolean(values['working-tree']);
       if (values.all) {
-        const commands = discoverWorkflowCommands(root);
+        const commit = workflowHead(root);
+        const commands = discoverWorkflowCommands(root, commit);
         if (!commands.length) throw new InputError('No committed Skill packages found in this project');
+        const dirtyFiles = scanWorkingTreeSkillDrift(root);
         const results = commands.map(command => {
           try {
-            return { command, ok: true, result: validateWorkflowSkill(root, command) };
+            return { command, ok: true, result: validateWorkflowSkill(root, command, commit, { workingTree, dirtyFiles }) };
           } catch (error) {
             return { command, ok: false, error: error instanceof Error ? error.message : String(error) };
           }
@@ -472,9 +481,10 @@ async function runWorkflowCli(argv: string[]) {
         if (failed.length) process.exitCode = 1;
         return print({ total: results.length, passed: results.length - failed.length, failed: failed.length, results });
       }
-      return print(validateWorkflowSkill(root, requireText(args[0], 'Skill command')));
+      return print(validateWorkflowSkill(root, requireText(args[0], 'Skill command'), undefined, { workingTree }));
     }
     if (!action || action === 'list') {
+      const { commandNames, discoverWorkflowCommands } = await import('./workflow-skills.js');
       const custom = discoverWorkflowCommands(root).filter(
         name => !commandNames.includes(name) && name !== 'ew-orchestrate' && name !== 'ew-odyssey',
       );
@@ -490,6 +500,7 @@ async function runWorkflowCli(argv: string[]) {
   if (group === 'agent') {
     return runAgentCommand(root, action, args, values, print);
   }
+  const { WorkflowStore, workflowId } = await import('./workflow-runtime.js');
   const store = new WorkflowStore(root);
   const id = () => workflowId(values.session ?? values.id, 'Session ID');
   const runId = () => workflowId(values.run ?? args[0], 'Run ID');
@@ -531,6 +542,7 @@ async function runWorkflowCli(argv: string[]) {
           { boundaryContract, goals, policy });
         if (existsSync(join(root, '.git'))) {
           try {
+            const { CodeGraph } = await import('./code.js');
             await new CodeGraph(root).refresh();
           } catch (error) {
             console.warn('Code graph refresh failed: ' + (error instanceof Error ? error.message : String(error)));
@@ -548,6 +560,8 @@ async function runWorkflowCli(argv: string[]) {
         // Completion and the immutable outbox commit before any model work.
         // Failure to dispatch cannot roll back a completed task.
         try {
+          const { memoryModelSettings } = await import('./memory-config.js');
+          const { startMemoryHookWorker } = await import('./memory-hook-jobs.js');
           const settings = memoryModelSettings(root);
           if (settings.baseUrl && settings.model) await startMemoryHookWorker(root, true);
         } catch (error) {
@@ -563,8 +577,11 @@ async function runWorkflowCli(argv: string[]) {
       if (action === 'check') return print(store.check(id(), runId(), gates));
       const target = values.run === undefined ? args[1] : args[0];
       if (action === 'skill-read') return print(store.readSkill(id(), runId(), values.from, target));
-      if (action === 'artifact-read') return print(store.readArtifact(id(), runId(), requireText(target, 'artifact ID or alias'),
-        wikiLookupScope(values.scope === undefined ? undefined : JSON.parse(values.scope))));
+      if (action === 'artifact-read') {
+        const { wikiLookupScope } = await import('./workflow-knowledge.js');
+        return print(store.readArtifact(id(), runId(), requireText(target, 'artifact ID or alias'),
+          wikiLookupScope(values.scope === undefined ? undefined : JSON.parse(values.scope))));
+      }
       if (action === 'complete') {
         const completed = store.completeRun(id(), runId(), requireText(values.summary, 'Run summary'),
           select(values.verdict ?? 'done', ['done', 'done_with_concerns'], 'verdict'), gates, mutation());

@@ -8,7 +8,10 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
-import { EVOLVE_DIR, InputError, evolveDir } from './common.js';
+import {
+  EVOLVE_DIR, InputError, RM_RETRY_OPTIONS, evolveDir, renameWithRetry, type RenameRetryOptions,
+} from './common.js';
+export { renameWithRetry, type RenameRetryOptions } from './common.js';
 import { workflowName } from './workflow-names.js';
 
 const bundle = fileURLToPath(new URL('../', import.meta.url));
@@ -224,47 +227,6 @@ function readManifest(path: string): InstallManifest {
     // 损坏的旧记录不阻断重装，重建为空记录。
   }
   return { schema_version: INSTALL_MANIFEST_VERSION, targets: {} };
-}
-
-const WIN32_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
-const RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200, 400] as const;
-const RM_RETRY_OPTIONS = { maxRetries: 5, retryDelay: 50 } as const;
-
-let sleepBuffer: Int32Array | undefined;
-
-function sleepSync(ms: number): void {
-  if (ms <= 0) return;
-  sleepBuffer ??= new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(sleepBuffer, 0, 0, ms);
-}
-
-export interface RenameRetryOptions {
-  platform?: NodeJS.Platform;
-  delaysMs?: readonly number[];
-  rename?: (from: string, to: string) => void;
-  sleep?: (ms: number) => void;
-}
-
-/**
- * Windows 下刚写入的目录或文件可能被 Defender 或宿主文件监听器短暂占用，
- * 导致 MoveFileExW 瞬时返回 EPERM / EBUSY / EACCES；仅在 win32 对瞬态锁码做短退避重试。
- */
-export function renameWithRetry(from: string, to: string, options: RenameRetryOptions = {}): void {
-  const platform = options.platform ?? process.platform;
-  const delays = options.delaysMs ?? RENAME_RETRY_DELAYS_MS;
-  const rename = options.rename ?? renameSync;
-  const sleep = options.sleep ?? sleepSync;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      rename(from, to);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      const retryable = platform === 'win32' && typeof code === 'string' && WIN32_TRANSIENT_RENAME_CODES.has(code);
-      if (!retryable || attempt >= delays.length) throw error;
-      sleep(delays[attempt]);
-    }
-  }
 }
 
 function replacePathAtomic(staged: string, dest: string, backup: string | undefined): void {
@@ -1741,6 +1703,95 @@ export async function installPlugins(root: string, options: PluginInstallOptions
   };
 }
 
+function pluginBundleSha256(
+  kind: PluginBundleKind,
+  selectedSkills: string[],
+  agents: string[],
+): string {
+  type VirtualDir = Map<string, VirtualDir | Buffer>;
+  const rootTree: VirtualDir = new Map();
+  const ensureDir = (segments: string[]): VirtualDir => {
+    let cur = rootTree;
+    for (const seg of segments) {
+      let child = cur.get(seg);
+      if (!(child instanceof Map)) {
+        child = new Map();
+        cur.set(seg, child);
+      }
+      cur = child;
+    }
+    return cur;
+  };
+  const putFile = (relPath: string, bytes: Buffer | string) => {
+    const parts = relPath.split('/').filter(Boolean);
+    const dir = ensureDir(parts.slice(0, -1));
+    dir.set(parts.at(-1)!, typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : bytes);
+  };
+  const addDiskTree = (diskDir: string, relParts: string[]) => {
+    const target = ensureDir(relParts);
+    for (const entry of readdirSync(diskDir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(diskDir, entry.name);
+      if (entry.isDirectory()) {
+        addDiskTree(full, [...relParts, entry.name]);
+      } else if (entry.isFile()) {
+        target.set(entry.name, readFileSync(full));
+      }
+    }
+  };
+  const version = bundlePackageVersion();
+  ensureDir(['skills']);
+  for (const name of selectedSkills) addDiskTree(join(source, name), ['skills', name]);
+  ensureDir(['agents']);
+  const agentHost: InstallHost = kind === 'codex' ? 'codex' : 'claude';
+  for (const name of agents) {
+    const rendered = renderAgentForHost(name, agentHost);
+    putFile(`agents/${rendered.fileName}`, rendered.content);
+  }
+  const logoSrc = join(assetsSource, 'logo.svg');
+  putFile('assets/logo.svg', existsSync(logoSrc) ? readFileSync(logoSrc) : FALLBACK_LOGO_SVG);
+
+  const serializeJson = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
+  if (kind === 'claude') {
+    putFile('.claude-plugin/plugin.json', serializeJson(buildClaudePluginManifest(selectedSkills, version)));
+  } else if (kind === 'codex') {
+    putFile('plugin.json', serializeJson(buildPortablePluginManifest(version)));
+    putFile('.codex-plugin/plugin.json', serializeJson(buildCodexCompatManifest(version)));
+  } else if (kind === 'agy') {
+    putFile('plugin.json', serializeJson(buildAgyPluginManifest(version)));
+    putFile('rules/AGENTS.md', buildPluginRulesMarkdown());
+  } else {
+    putFile('.claude-plugin/plugin.json', serializeJson(buildClaudePluginManifest(selectedSkills, version)));
+    putFile('.claude-plugin/marketplace.json', serializeJson(buildClaudeMarketplaceManifest('./', version)));
+    putFile('.codex-plugin/plugin.json', serializeJson(buildCodexCompatManifest(version)));
+    putFile('.agents/plugins/marketplace.json', serializeJson({
+      name: PLUGIN_NAME,
+      interface: { displayName: PLUGIN_DISPLAY_NAME },
+      plugins: [buildCodexMarketplaceEntry('./')],
+    }));
+    putFile('.antigravity-plugin/plugin.json', serializeJson(buildAgyPluginManifest(version)));
+    putFile('rules/AGENTS.md', buildPluginRulesMarkdown());
+  }
+
+  const hash = createHash('sha256');
+  const walkVirtual = (node: VirtualDir, prefix: string) => {
+    const keys = [...node.keys()].sort((a, b) => a.localeCompare(b));
+    for (const key of keys) {
+      const item = node.get(key)!;
+      const rel = prefix ? `${prefix}/${key}` : key;
+      if (item instanceof Map) {
+        hash.update(`dir:${rel}\n`);
+        walkVirtual(item, rel);
+      } else {
+        hash.update(`file:${rel}\n`);
+        hash.update(item);
+      }
+    }
+  };
+  walkVirtual(rootTree, '');
+  return hash.digest('hex');
+}
+
 export function pluginStatus(root: string, options: { scope?: InstallScope; host?: string } = {}) {
   const scope: InstallScope = options.scope ?? 'project';
   const filePath = manifestPath(root, scope);
@@ -1753,16 +1804,7 @@ export function pluginStatus(root: string, options: { scope?: InstallScope; host
     const resolved = resolvePluginTarget(root, scope, host);
     const record = manifest.plugins?.[resolve(resolved.pluginDir)];
     const onDisk = hasPluginManifest(resolved.pluginDir);
-    const stage = mkdtempSync(join(tmpdir(), 'evolve-plugin-status-'));
-    let bundleHash = '';
-    try {
-      const staged = join(stage, PLUGIN_NAME);
-      mkdirSync(staged, { recursive: true });
-      stagePluginContents(staged, host, selectedSkills, agents);
-      bundleHash = directorySha256(staged);
-    } finally {
-      rmSync(stage, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
-    }
+    const bundleHash = pluginBundleSha256(host, selectedSkills, agents);
     const diskHash = onDisk ? directorySha256(resolved.pluginDir) : undefined;
     const status = !onDisk ? 'not_installed' : diskHash === bundleHash ? 'up_to_date' : 'outdated';
     return {

@@ -2,7 +2,12 @@
 import { Jieba } from '@node-rs/jieba';
 import { dict } from '@node-rs/jieba/dict.js';
 
-const jieba = Jieba.withDict(dict);
+let cachedJieba: Jieba | undefined;
+
+function getJieba(): Jieba {
+  return (cachedJieba ??= Jieba.withDict(dict));
+}
+
 export const ZH_STOP_WORDS = new Set([
   "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一",
   "一个", "上", "也", "很", "到", "说", "要", "去", "你", "会", "着",
@@ -16,7 +21,7 @@ export const ZH_STOP_WORDS = new Set([
 ]);
 
 export function buildFtsQuery(text: string): string | null {
-  const allWords = jieba.cutForSearch(text, true)
+  const allWords = getJieba().cutForSearch(text, true)
     .map(word => word.trim())
     .filter(word => /[\p{L}\p{N}]/u.test(word));
   if (!allWords.length) return null;
@@ -27,7 +32,7 @@ export function buildFtsQuery(text: string): string | null {
 }
 
 export function tokenizeForFts(text: string): string {
-  return jieba.cutForSearch(text, true).join(' ');
+  return getJieba().cutForSearch(text, true).join(' ');
 }
 
 export function bm25RankToScore(rank: number): number {

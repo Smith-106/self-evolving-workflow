@@ -263,7 +263,7 @@ export interface UnifiedCodeHit {
 export type UnifiedSearchHit = (KnowledgeRecord & { score: number }) | UnifiedCodeHit;
 
 export interface UnifiedSearchSources {
-  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties'>>;
+  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties' | 'getUsageSignals'>>;
   code?: Pick<CodeGraph, 'search'>;
 }
 
@@ -528,11 +528,17 @@ export async function unifiedSearch(
     Promise.all(kinds.map(readKnowledge)),
     readCode(),
   ]);
-  const feedbackPenalties = applyDecay !== false && from.includes('kb') && sources.kb?.getFeedbackPenalties
-    ? sources.kb.getFeedbackPenalties(scope)
+  const needSignals = from.includes('kb') && (applyDecay !== false || explore !== false);
+  const usageSignals = needSignals && sources.kb?.getUsageSignals
+    ? sources.kb.getUsageSignals(scope)
+    : undefined;
+  const feedbackPenalties = applyDecay !== false && from.includes('kb')
+    ? usageSignals?.penalties ?? sources.kb?.getFeedbackPenalties?.(scope) ?? new Map<string, number>()
     : new Map<string, number>();
   const merged = fuseSearchLists([...knowledgeLists, code], text, feedbackPenalties);
-  const hitCounts = explore !== false && from.includes('kb') ? sources.kb?.getSearchHitCounts?.(scope) : undefined;
+  const hitCounts = explore !== false && from.includes('kb')
+    ? usageSignals?.hitCounts ?? sources.kb?.getSearchHitCounts?.(scope)
+    : undefined;
   const isExploreEligible = (hit: UnifiedSearchHit) =>
     hit.source !== 'kb' ||
     (hit.status === 'active' && hit.confidence !== 'contested' && !hit.conflictsWith?.length && !feedbackPenalties.has(hitKey(hit)));

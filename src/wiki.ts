@@ -11,7 +11,13 @@ import { slugify } from './upstream/slug.js';
 import { DEFAULT_PURPOSE, DEFAULT_SCHEMA } from './upstream/template.js';
 import { tokenizeWiki } from './wiki-tokens.js';
 import { appliesToContext, contextSpecificity, readWikiEntryMetadata, type WikiContext, type WikiEntryMetadata } from './wiki-entry.js';
-import type { WikiIngestOptions } from './wiki-ingest.js';
+import {
+  readWikiPages,
+  structuralPages,
+  type WikiIngestOptions,
+  type WikiPage,
+  type WikiPageFile,
+} from './wiki-pages.js';
 import type { KnowledgeReads } from './knowledge-reads.js';
 import type { KnowledgeOutcome } from './knowledge-reads.js';
 import {
@@ -21,23 +27,10 @@ import {
   type KnowledgeUsageRecord,
 } from './knowledge-decay.js';
 
-interface Page {
-  id: string;
-  title: string;
-  type: string;
-  path: string;
-  snippet: string;
-  sources: string[];
-  entry?: WikiEntryMetadata;
-}
+export { readWikiPages, structuralPages, type WikiIngestOptions };
 
-interface PageFile extends Page {
-  body: string;
-  tags: string[];
-  links: string[];
-  updatedAt: string;
-  hasExplicitTimestamp: boolean;
-}
+type Page = WikiPage;
+type PageFile = WikiPageFile;
 
 export interface WikiSearchOptions {
   limit?: number;
@@ -61,62 +54,6 @@ export interface WikiHit extends Page {
   hop: number;
   via?: string;
   related: Array<{ id: string; title: string; path: string; direction: 'in' | 'out' | 'both' }>;
-}
-
-export const structuralPages = new Set(['wiki/index.md', 'wiki/schema.md', 'wiki/purpose.md', 'wiki/log.md', 'wiki/overview.md']);
-
-function resolvePageUpdatedAt(frontmatter: Record<string, unknown>, fullPath: string): { updatedAt: string; explicit: boolean } {
-  for (const field of [frontmatter.timestamp, frontmatter.date]) {
-    if (typeof field === 'string' && field.trim()) {
-      const parsed = Date.parse(field.trim());
-      if (Number.isFinite(parsed)) return { updatedAt: new Date(parsed).toISOString(), explicit: true };
-    } else if (field instanceof Date && Number.isFinite(field.getTime())) {
-      return { updatedAt: field.toISOString(), explicit: true };
-    }
-  }
-  return { updatedAt: statSync(fullPath).mtime.toISOString(), explicit: false };
-}
-
-export function readWikiPages(root: string, entriesOnly = false): PageFile[] {
-  const pages: PageFile[] = [];
-  function walk(dir: string, prefix: string) {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      const path = `${prefix}/${entry.name}`;
-      if (!entriesOnly && entry.isDirectory() && entry.name !== 'media') walk(full, path);
-      if (!entry.isFile() || !/\.md$/i.test(entry.name) || structuralPages.has(path.toLowerCase())) continue;
-      const content = readFileSync(full, 'utf8').replace(/^\uFEFF/, '');
-      const { frontmatter, body } = parseFrontmatter(content);
-      const title = typeof frontmatter.title === 'string' && frontmatter.title.trim()
-        ? frontmatter.title.trim()
-        : body.match(/^#\s+(.+)$/m)?.[1].trim() || basename(entry.name).replace(/\.md$/i, '').replaceAll('-', ' ');
-      const snippet = typeof frontmatter.description === 'string' && frontmatter.description.trim()
-        ? frontmatter.description.trim()
-        : [...body.replace(/^#+\s+.*$/gm, '').trim()].slice(0, 160).join('').replace(/\s+/g, ' ');
-      const entryMeta = path.startsWith('wiki/entries/') ? readWikiEntryMetadata(path, frontmatter, body) : undefined;
-      const rawTags = Array.isArray(frontmatter.tags) ? frontmatter.tags.filter((item): item is string => typeof item === 'string') : [];
-      const tags = [...new Set([...rawTags, ...(entryMeta?.keywords ?? []), ...(entryMeta?.categories ?? [])])];
-      const resolvedTime = resolvePageUpdatedAt(frontmatter, full);
-      pages.push({
-        id: path.slice(5, -3), title, type: frontmatter.type.toLowerCase(), path, snippet,
-        sources: readSources(content), body, tags,
-        updatedAt: resolvedTime.updatedAt, hasExplicitTimestamp: resolvedTime.explicit,
-        ...(entryMeta ? { entry: entryMeta } : {}),
-        links: [...body.matchAll(/\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g)].map(link => link[1].trim()),
-      });
-    }
-  }
-  if (entriesOnly) {
-    const wiki = lstatSync(join(root, 'wiki'), { throwIfNoEntry: false });
-    if (!wiki) return pages;
-    const entries = wiki.isDirectory() ? lstatSync(join(root, 'wiki', 'entries'), { throwIfNoEntry: false }) : undefined;
-    if (!wiki.isDirectory() || (entries && !entries.isDirectory())) throw new InputError('Expected a regular Wiki entries directory');
-    if (entries) walk(join(root, 'wiki', 'entries'), 'wiki/entries');
-  } else {
-    walk(join(root, 'wiki'), 'wiki');
-  }
-  return pages;
 }
 
 function findEntry(pages: PageFile[], id: string) {
@@ -398,6 +335,39 @@ export class Wiki {
 
   getUsage(pageId: string): KnowledgeUsageRecord | undefined {
     return this.getUsageMap([pageId]).get(pageId);
+  }
+
+  /**
+   * 快速读取受管 Wiki 条目的 `constraint`/`reference` 分类映射；优先复用索引库以免重复扫描磁盘。
+   */
+  readEntryModes(): Map<string, 'constraint' | 'reference'> {
+    const modes = new Map<string, 'constraint' | 'reference'>();
+    const indexPath = this.ensureIndexPath();
+    if (indexPath) {
+      const db = openDb(indexPath, true);
+      try {
+        const hasEntries = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wiki_entries'").get();
+        if (hasEntries) {
+          const rows = db.prepare("SELECT page_id, json_extract(metadata, '$.mode') AS mode FROM wiki_entries").all() as Array<{
+            page_id: string;
+            mode: string | null;
+          }>;
+          for (const row of rows) {
+            modes.set(row.page_id, row.mode === 'constraint' ? 'constraint' : 'reference');
+          }
+          return modes;
+        }
+      } catch {
+        // 索引缺少 wiki_entries 时回退读取 entries 目录。
+      } finally {
+        db.close();
+      }
+    }
+    if (!this.hasWiki()) return modes;
+    for (const page of readWikiPages(this.root, true)) {
+      if (page.entry) modes.set(page.id, page.entry.mode);
+    }
+    return modes;
   }
 
   getUsageMap(pageIds?: readonly string[]): Map<string, KnowledgeUsageRecord> {
@@ -713,22 +683,10 @@ function readHits(
       }>
     : [];
   const usageById = new Map(usageRows.map(row => [row.page_id, row]));
-  const graph = new UndirectedGraph();
-  const outgoing = new Map<string, Set<string>>();
-  for (const page of pages.values()) {
-    graph.addNode(page.id, { label: page.title });
-    outgoing.set(page.id, new Set());
-  }
   const edges = db.prepare('SELECT source_id AS source, target_id AS target FROM graph_edge ORDER BY source_id, target_id')
     .all() as Array<{ source: string; target: string }>;
-  for (const { source, target } of edges) {
-    if (source === target || !graph.hasNode(source) || !graph.hasNode(target)) continue;
-    graph.mergeUndirectedEdge(source, target);
-    outgoing.get(source)!.add(target);
-  }
-  const expanded = graphMultiHopSearch(graph, seeds, { hop, decay, minScore: 0,
-    ...(all ? { maxNodes: pages.size } : {}),
-  })
+
+  const scoreAndRank = (candidates: Array<{ id: string; score: number; hop: number; via?: string }>) => candidates
     .map(hit => {
       const page = pages.get(hit.id)!;
       const decayKind: KnowledgeDecayKind = page.entry?.mode ?? 'reference';
@@ -755,6 +713,61 @@ function readHits(
     })
     .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id))
     .slice(0, limit);
+
+  if (hop === 0) {
+    const uniqueSeeds = new Map<string, { id: string; score: number; hop: number; via?: string }>();
+    for (const seed of seeds) {
+      if (!pages.has(seed.id)) continue;
+      const prev = uniqueSeeds.get(seed.id);
+      if (!prev || seed.score > prev.score) uniqueSeeds.set(seed.id, { id: seed.id, score: seed.score, hop: 0 });
+    }
+    const expanded = scoreAndRank([...uniqueSeeds.values()]);
+    const included = new Set(expanded.map(item => item.id));
+    const undirected = new Map<string, Set<string>>();
+    const outgoing = new Map<string, Set<string>>();
+    for (const { source, target } of edges) {
+      if (source === target || !pages.has(source) || !pages.has(target)) continue;
+      let sOut = outgoing.get(source);
+      if (!sOut) outgoing.set(source, (sOut = new Set()));
+      sOut.add(target);
+      let sAdj = undirected.get(source);
+      if (!sAdj) undirected.set(source, (sAdj = new Set()));
+      sAdj.add(target);
+      let tAdj = undirected.get(target);
+      if (!tAdj) undirected.set(target, (tAdj = new Set()));
+      tAdj.add(source);
+    }
+    const results: WikiHit[] = expanded.map(({ id, score, hop: h, via }) => ({
+      ...pages.get(id)!, score, hop: h, via,
+      related: [...(undirected.get(id) ?? [])]
+        .sort((a, b) => (undirected.get(b)?.size ?? 0) - (undirected.get(a)?.size ?? 0) || a.localeCompare(b))
+        .slice(0, 10)
+        .map(neighbor => ({
+          id: neighbor,
+          title: pages.get(neighbor)!.title,
+          path: pages.get(neighbor)!.path,
+          direction: outgoing.get(id)?.has(neighbor) ? (outgoing.get(neighbor)?.has(id) ? 'both' : 'out') : 'in',
+        })),
+    }));
+    const links = edges.filter(({ source, target }) => included.has(source) && included.has(target))
+      .map(({ source, target }) => ({ source: pages.get(source)!.path, target: pages.get(target)!.path }));
+    return { results, links };
+  }
+
+  const graph = new UndirectedGraph();
+  const outgoing = new Map<string, Set<string>>();
+  for (const page of pages.values()) {
+    graph.addNode(page.id, { label: page.title });
+    outgoing.set(page.id, new Set());
+  }
+  for (const { source, target } of edges) {
+    if (source === target || !graph.hasNode(source) || !graph.hasNode(target)) continue;
+    graph.mergeUndirectedEdge(source, target);
+    outgoing.get(source)!.add(target);
+  }
+  const expanded = scoreAndRank(graphMultiHopSearch(graph, seeds, { hop, decay, minScore: 0,
+    ...(all ? { maxNodes: pages.size } : {}),
+  }));
   const results: WikiHit[] = expanded.map(({ id, score, hop, via }) => ({
     ...pages.get(id)!, score, hop, via,
     related: graph.neighbors(id).sort((a, b) => graph.degree(b) - graph.degree(a) || a.localeCompare(b)).slice(0, 10)

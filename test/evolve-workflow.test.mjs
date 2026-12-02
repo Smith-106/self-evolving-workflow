@@ -106,8 +106,13 @@ test('All shipped step and mode contracts resolve in the installed Git packages'
     assert.equal(names.length, 25);
     assert.equal(names.filter(name => name.startsWith('ew-')).length, 25);
     assert.ok(names.includes('ew-odyssey-arch'));
+    const batch = f.evolve('skill', 'validate', '--all');
+    assert.equal(batch.failed, 0);
+    const byCommand = new Map(batch.results.map(entry => [entry.command, entry]));
     for (const name of names) {
-      const binding = f.evolve('skill', 'validate', name);
+      const entry = byCommand.get(name);
+      assert.ok(entry && entry.ok, name);
+      const binding = entry.result;
       assert.match(binding.commit, /^[0-9a-f]{40}$/);
       assert.equal(binding.entry, 'SKILL.md');
       if (name.startsWith('ew-odyssey-')) {
@@ -118,6 +123,10 @@ test('All shipped step and mode contracts resolve in the installed Git packages'
         assert.equal(binding.skill_id, name);
       }
     }
+    assert.ok(byCommand.get('ew-orchestrate')?.ok);
+    assert.ok(byCommand.get('ew-odyssey')?.ok);
+    const single = f.evolve('skill', 'validate', 'ew-odyssey-arch');
+    assert.equal(single.validated, true);
     const session = 'readonly-audit';
     f.open(session, '');
     assert.throws(() => f.evolve('session', 'step', 'add', ...f.fence(session), '--step-id', 'audit',

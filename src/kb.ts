@@ -699,52 +699,43 @@ export class KnowledgeStore {
     return false;
   }
 
-  getFeedbackPenalties(scope: KnowledgeScope = 'local'): Map<string, number> {
+  getUsageSignals(scope: KnowledgeScope = 'local'): {
+    penalties: Map<string, number>;
+    hitCounts: Map<string, number>;
+  } {
     const penalties = new Map<string, number>();
+    const hitCounts = new Map<string, number>();
     const penaltyOf = (ineffective = 0, conflict = 0) =>
       ineffective > 0 || conflict > 0 ? 1 / (1 + 0.6 * ineffective + 1.2 * conflict) : 1;
     for (const layer of this.layersForScope(scope)) {
       if (layer.wiki) {
-        const wikiPages = layer.wiki.hasWiki() ? new Map(readWikiPages(layer.wiki.root).map(item => [item.id, item])) : new Map();
+        const entryModes = layer.wiki.readEntryModes();
         for (const [id, usage] of layer.wiki.getUsageMap()) {
-          const factor = penaltyOf(usage.ineffectiveCount, usage.conflictCount);
-          if (factor >= 1) continue;
-          const kind = wikiPages.get(id)?.entry?.mode ?? 'reference';
+          const kind = entryModes.get(id) ?? 'reference';
           const key = `${kind}:${id}`;
-          if (!penalties.has(key)) penalties.set(key, factor);
+          if (!hitCounts.has(key)) hitCounts.set(key, usage.searchHits);
+          const factor = penaltyOf(usage.ineffectiveCount, usage.conflictCount);
+          if (factor < 1 && !penalties.has(key)) penalties.set(key, factor);
         }
       }
       if (layer.memory) {
         for (const [id, usage] of layer.memory.getUsageMap()) {
-          const factor = penaltyOf(usage.ineffectiveCount, usage.conflictCount);
-          if (factor >= 1) continue;
           const key = `episodic:${id}`;
-          if (!penalties.has(key)) penalties.set(key, factor);
+          if (!hitCounts.has(key)) hitCounts.set(key, usage.searchHits);
+          const factor = penaltyOf(usage.ineffectiveCount, usage.conflictCount);
+          if (factor < 1 && !penalties.has(key)) penalties.set(key, factor);
         }
       }
     }
-    return penalties;
+    return { penalties, hitCounts };
+  }
+
+  getFeedbackPenalties(scope: KnowledgeScope = 'local'): Map<string, number> {
+    return this.getUsageSignals(scope).penalties;
   }
 
   getSearchHitCounts(scope: KnowledgeScope = 'local'): Map<string, number> {
-    const counts = new Map<string, number>();
-    for (const layer of this.layersForScope(scope)) {
-      if (layer.wiki) {
-        const wikiPages = layer.wiki.hasWiki() ? new Map(readWikiPages(layer.wiki.root).map(item => [item.id, item])) : new Map();
-        for (const [id, usage] of layer.wiki.getUsageMap()) {
-          const kind = wikiPages.get(id)?.entry?.mode ?? 'reference';
-          const key = `${kind}:${id}`;
-          if (!counts.has(key)) counts.set(key, usage.searchHits);
-        }
-      }
-      if (layer.memory) {
-        for (const [id, usage] of layer.memory.getUsageMap()) {
-          const key = `episodic:${id}`;
-          if (!counts.has(key)) counts.set(key, usage.searchHits);
-        }
-      }
-    }
-    return counts;
+    return this.getUsageSignals(scope).hitCounts;
   }
 
   async search(query: string, filters: KnowledgeFilters = {}) {
@@ -772,7 +763,6 @@ export class KnowledgeStore {
 
     for (const layer of this.layersForScope(filters.scope ?? 'local')) {
       if (includeWiki && layer.wiki && (Boolean(layer.wiki.readableIndexPath()) || layer.wiki.hasWiki())) {
-        const pagesById = new Map(readWikiPages(layer.wiki.root).map(item => [item.id, item]));
         const rawHits = layer.wiki.searchAll(text, {
           hop,
           includeHistory,
@@ -781,6 +771,7 @@ export class KnowledgeStore {
           applyDecay: filters.applyDecay,
           trackUsage: false,
         }).results;
+        const pagesById = rawHits.length ? new Map(readWikiPages(layer.wiki.root).map(item => [item.id, item])) : new Map();
         const layerWikiHits: KnowledgeRecord[] = [];
         const hasContextFilters = Boolean(
           wikiContext.task || wikiContext.paths?.length || wikiContext.categories?.length ||

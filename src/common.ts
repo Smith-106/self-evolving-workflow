@@ -1,10 +1,93 @@
-import { existsSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
 
 export const EVOLVE_DIR = '.evolve';
 export const LEGACY_AGENT_MEMORY_DIR = '.agent-memory';
+export const WIN32_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+export const RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200, 400] as const;
+export const RM_RETRY_OPTIONS = { maxRetries: 5, retryDelay: 50 } as const;
+
+let sleepBuffer: Int32Array | undefined;
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  sleepBuffer ??= new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(sleepBuffer, 0, 0, ms);
+}
+
+export interface RenameRetryOptions {
+  platform?: NodeJS.Platform;
+  delaysMs?: readonly number[];
+  rename?: (from: string, to: string) => void;
+  sleep?: (ms: number) => void;
+}
+
+/**
+ * Windows 下刚写入的目录或文件可能被 Defender 或宿主文件监听器短暂占用，
+ * 导致 MoveFileExW 瞬时返回 EPERM / EBUSY / EACCES；仅在 win32 对瞬态锁码做短退避重试。
+ */
+export function renameWithRetry(from: string, to: string, options: RenameRetryOptions = {}): void {
+  const platform = options.platform ?? process.platform;
+  const delays = options.delaysMs ?? RENAME_RETRY_DELAYS_MS;
+  const rename = options.rename ?? renameSync;
+  const sleep = options.sleep ?? sleepSync;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      const retryable = platform === 'win32' && typeof code === 'string' && WIN32_TRANSIENT_RENAME_CODES.has(code);
+      if (!retryable || attempt >= delays.length) throw error;
+      sleep(delays[attempt]);
+    }
+  }
+}
+
+export function stripBom(text: string): string {
+  return text.replace(/^\uFEFF/, '');
+}
+
+export function sha256Hex(value: Buffer | string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export function sha256Prefixed(value: Buffer | string): string {
+  return 'sha256:' + sha256Hex(value);
+}
+
+export function assertObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InputError(`Invalid ${label}`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/**
+ * 以临时独占写入 + win32 重试重命名原子落盘文本/二进制内容，避免半截文件或瞬态锁冲突。
+ */
+export function writeTextAtomic(path: string, content: Buffer | string, options?: { mode?: number }): void {
+  mkdirSync(dirname(path), { recursive: true, ...(options?.mode !== undefined && process.platform !== 'win32' ? { mode: 0o700 } : {}) });
+  const temp = join(dirname(path), `.evolve-${process.pid}-${randomUUID().slice(0, 8)}.tmp`);
+  try {
+    writeFileSync(temp, content, {
+      ...(typeof content === 'string' ? { encoding: 'utf8' as const } : {}),
+      flag: 'wx',
+      ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+    });
+    renameWithRetry(temp, path);
+  } finally {
+    rmSync(temp, { force: true, ...RM_RETRY_OPTIONS });
+  }
+}
+
+export function writeJsonAtomic(path: string, value: unknown, options?: { mode?: number; compact?: boolean }): void {
+  const serialized = options?.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2) + '\n';
+  writeTextAtomic(path, serialized, options);
+}
 
 /**
  * 解析项目的 `.evolve` 包裹目录。若目标目录本身已名为 `.evolve`（如全局 `~/.evolve`），则直接返回以避免双重嵌套。

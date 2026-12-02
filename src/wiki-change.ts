@@ -9,7 +9,7 @@ import {
 import { parseFrontmatter } from './upstream/frontmatter.js';
 import { unionSources } from './upstream/merge.js';
 import { readWikiEntryMetadata } from './wiki-entry.js';
-import type { Wiki } from './wiki.js';
+import type { WikiIndexTarget } from './wiki-pages.js';
 
 type Operation = 'create' | 'update' | 'promote' | 'retire';
 type State = 'pending' | 'applying' | 'applied';
@@ -40,7 +40,7 @@ function object(value: unknown, name: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function entryPath(wiki: Wiki, id: string): string {
+function entryPath(wiki: WikiIndexTarget, id: string): string {
   if (!/^entries\/[a-z0-9][a-z0-9_-]*$/.test(id) || /^entries\/(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id)) {
     throw new InputError('Expected an exact portable Wiki entry ID such as entries/preflight');
   }
@@ -68,7 +68,7 @@ export function closeoutDbPath(root: string): string {
   return resolveEvolveStorage(root, ['closeout.db'], join(resolve(root), LEGACY_AGENT_MEMORY_DIR, 'closeout.db'));
 }
 
-function openChanges(wiki: Wiki) {
+function openChanges(wiki: WikiIndexTarget) {
   const path = closeoutDbPath(wiki.root);
   mkdirSync(dirname(path), { recursive: true });
   const db = openDb(path);
@@ -159,7 +159,7 @@ function parseDraft(value: unknown): ChangeDraft {
   };
 }
 
-export function proposeWikiChange(wiki: Wiki, value: unknown, evidence: readonly string[], candidate?: {
+export function proposeWikiChange(wiki: WikiIndexTarget, value: unknown, evidence: readonly string[], candidate?: {
   closeout: string; id: string; sources: readonly string[]; related: string[];
 }) {
   const draft = parseDraft(value);
@@ -253,7 +253,7 @@ export function proposeWikiChange(wiki: Wiki, value: unknown, evidence: readonly
   }
 }
 
-function assertUniqueContent(wiki: Wiki, entry: string, after: string): void {
+function assertUniqueContent(wiki: WikiIndexTarget, entry: string, after: string): void {
   const matches = wiki.getEntriesByExactBody(parseFrontmatter(after).body).filter(page => page.id !== entry);
   if (matches.length > 0) {
     throw new InputError(`Wiki content already matches ${matches.map(page => page.id).join(', ')}; review the existing entries`);
@@ -272,7 +272,7 @@ function writeChange(path: string, change: Change): void {
   }
 }
 
-export function applyWikiChange(wiki: Wiki, id: string) {
+export function applyWikiChange(wiki: WikiIndexTarget, id: string) {
   exactChangeId(id);
   const db = openChanges(wiki);
   try {
@@ -298,7 +298,7 @@ export function applyWikiChange(wiki: Wiki, id: string) {
   }
 }
 
-export function listWikiChanges(wiki: Wiki, selection?: { id?: string; entry?: string }) {
+export function listWikiChanges(wiki: WikiIndexTarget, selection?: { id?: string; entry?: string }) {
   if (selection?.id) exactChangeId(selection.id);
   if (selection?.entry) entryPath(wiki, selection.entry);
   const path = closeoutDbPath(wiki.root);
@@ -321,7 +321,7 @@ export function listWikiChanges(wiki: Wiki, selection?: { id?: string; entry?: s
 /**
  * 删除受管 Wiki 条目文件并刷新索引；受锁保护条目拒绝删除。
  */
-export function deleteWikiEntry(wiki: Wiki, entryId: string): { deleted: boolean; id: string; path?: string } {
+export function deleteWikiEntry(wiki: WikiIndexTarget, entryId: string): { deleted: boolean; id: string; path?: string } {
   const path = entryPath(wiki, entryId);
   const content = readEntry(path);
   if (content === null) return { deleted: false, id: entryId };
