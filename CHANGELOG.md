@@ -2,6 +2,22 @@
 
 All notable changes to `self-evolving-workflow` are documented in this file.
 
+## [0.8.2] - 2026-12-02
+
+### 中文说明
+
+- **记忆生命周期（`active` / `superseded` / `archived`）与取代链路**：新增 `MemoryLifecycleStatus`、`status` 与 `superseded_by` 列（兼容只读/历史库延迟检查），默认检索、列表与 Exact 匹配过滤已取代或归档记录（支持 `--status deprecated|all` 追溯），并在 `kb add` / `kb update` 打通 `--status` 与 `--supersedes`。
+- **反馈驱动衰减与检索降权闭环**：扩展 `computeDecayFactor` 与 `applyBoundedExploration`，使 `kb feedback` 的 `ineffective` / `conflict` 统计持久化至 `memory_usage` 与 `wiki_usage`，加速负向记录衰减并在 RRF 融合、Exact 排序与探索提权中进行惩罚/屏蔽。
+- **全量冲突/包含与膨胀 Lint 治理**：`kb lint` 移除 300 条记忆截断上限，新增 `bloated_memory`（`>8,000` P2 / `>32,000` P1）、`subset_duplicate`、`needs_review` 与 `apps|packages` 代码锚点；`knowledge-conflict` 补齐预计算特征剪枝、分句级 `opposite_stance` 与对齐一致的 `subset_containment` 检测；`extractMemoryInputs` 新增按 `AGENT_MEMORY_MAX_PROMPT_CHARS`（默认 `18,000`）分块裁剪，避免小上下文模型收尾溢出。
+- **验证**：`npm run build` 通过、16 个测试文件 160/160 通过、`npm run test:ew-layout` 通过、`npm run test:release-gate-flow` 通过、`skill validate --all` 32/32 通过、`npm pack --dry-run` 354 个文件（8.7 MB）。
+
+### English Summary
+
+- **Episodic Memory Lifecycle (`active` / `superseded` / `archived`)**: Added `MemoryLifecycleStatus`, `status`, and `superseded_by` columns with read-only legacy DB compatibility, filtered default search/list/exact queries to `active` records (preserving `--status deprecated|all`), and wired `--status` / `--supersedes` in `kb add` and `kb update`.
+- **Feedback-Driven Decay & Search Demotion Loop**: Extended `computeDecayFactor` and `applyBoundedExploration` with persisted `helpful_count`, `ineffective_count`, and `conflict_count` across `memory_usage` and `wiki_usage`, accelerating decay and demoting penalized/contested entries in RRF, exact search, and exploration slots.
+- **Full-Corpus Conflict/Containment Lint & Prompt Chunking**: Removed the 300-record cap in `kb lint`, added `bloated_memory`, `subset_duplicate`, negative-feedback `needs_review`, and `apps|packages` repo anchors; added precomputed pruning, clause-level `opposite_stance`, and step-1 `subset_containment` in `knowledge-conflict`; added `AGENT_MEMORY_MAX_PROMPT_CHARS` (default `18,000`) chunking in `extractMemoryInputs`.
+- **Verification**: `npm run build` passed; all 16 test files passed (`160/160`); `npm run test:ew-layout` passed; `npm run test:release-gate-flow` passed; `skill validate --all` `32/32` passed; `npm pack --dry-run` 354 files (8.7 MB unpacked).
+
 ## [0.8.1] - 2026-12-01
 
 ### 中文说明
