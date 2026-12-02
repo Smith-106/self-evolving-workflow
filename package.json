@@ -1,6 +1,6 @@
 {
   "name": "self-evolving-workflow",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Self-Evolving Workflow with a local code graph, a Markdown wiki, and agent memory search",
   "repository": {
     "type": "git",
@@ -68,7 +68,6 @@
     "test:codex-campaigns": "npm run build && node test/codex-workflow.mjs odyssey swarm",
     "test:legacy-codex-chain": "node test/codex-chain.mjs",
     "test:legacy-codex-campaigns": "node test/codex-campaigns.mjs",
-    "test:release-gate-flow": "npm run build && node test/release-gate-flow.mjs",
     "test:ew-layout": "node test/ew-layout.mjs",
     "test:legacy-closeout": "npm run build && node test/maestro-closeout.mjs",
     "prepack": "npm run build"
