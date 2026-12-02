@@ -102,7 +102,7 @@ export function recordConversationSignals(
   const created: MemoryReminder[] = [];
   const now = new Date().toISOString();
 
-  const projectFlag = `--project ${JSON.stringify(nativeCloseoutProject(root))}`;
+  const projectFlag = '--project <project-id>';
   if (corrections.length > 0 || errorCount >= 2 || (errors.length > 0 && messages.length >= 2)) {
     const signals = [
       ...(corrections.length > 0 ? ['user_correction'] : []),

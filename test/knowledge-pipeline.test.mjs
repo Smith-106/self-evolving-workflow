@@ -240,7 +240,7 @@ test('R4 fixes: nested savepoints, not_applicable feedback parity, corrupt job/r
   assert.equal(wUsage?.ineffectiveCount ?? 0, 0);
   assert.ok(wUsage?.lastFeedbackAt);
 
-  // REL-08 & OBS-15: corrupt hook job / reminder does not brick store; reminders use resolved project name
+  // REL-08 & OBS-15: corrupt hook job / reminder does not brick store; completed unharvested sessions expand <id>/<project-id>
   mkdirSync(join(root, '.evolve', 'hook-jobs'), { recursive: true });
   writeFileSync(join(root, '.evolve', 'hook-jobs', 'a'.repeat(64) + '.json'), '{not-valid-json');
   assert.deepEqual(readMemoryHookJobs(root), []);
@@ -254,6 +254,17 @@ test('R4 fixes: nested savepoints, not_applicable feedback parity, corrupt job/r
     messages: [{ id: 'u1', role: 'user', timestamp: '2026-12-01T00:00:00Z', content: '不对，这里漏掉了关键校验。' }],
   });
   assert.equal(reminders.length, 1);
-  assert.doesNotMatch(reminders[0].recommended_command, /<project-id>/);
-  assert.match(reminders[0].recommended_command, /--project /);
+  assert.match(reminders[0].recommended_command, /evolve kb harvest conversation sess-rem --host codex --project <project-id>/);
+
+  const unharvestedStore = new WorkflowStore(root);
+  unharvestedStore.open('sess-unharvested', 'Check unharvested reminder expansion', 'Done', [
+    { id: 'd1', command: '', args: [], kind: 'decision', decision_ref: 'gate-1' },
+  ], { actor: 'test' });
+  unharvestedStore.decide('sess-unharvested', 'gate-1', 'proceed', 'ok', { actor: 'test', evidence: ['test:ok'] });
+  unharvestedStore.completeSession('sess-unharvested', { actor: 'test', requestId: 'complete-unharvested' }, 'fixture-proj');
+  const { buildSessionStartNotice } = await import('../dist/memory-reminders.js');
+  const startNotice = buildSessionStartNotice(root, 'codex');
+  assert.ok(startNotice);
+  assert.doesNotMatch(startNotice, /harvest session <id>|--project <project-id>.*harvest session/);
+  assert.match(startNotice, /evolve kb harvest session sess-unharvested --project "fixture-proj"/);
 });
