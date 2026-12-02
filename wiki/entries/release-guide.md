@@ -24,12 +24,14 @@ sources:
   - tag:v0.6.0
   - agy:d14e6394-b385-4204-bb05-35b7b7c441fb
   - tag:v0.7.0
+  - commit:13236f3
+  - tag:v0.8.2
 type: other
 ---
 
-### [2026-11-24] 版本发布流程（锚点：self-evolving-workflow@f5f3d81）
+### [2026-12-02] 版本发布流程（锚点：self-evolving-workflow@v0.8.2 / v0.8.3）
 
-本仓库在 2026-11-22 至 2026-11-24 的多次发布（v0.3.0 ~ v0.7.0）中形成了一致的标准发布流程（自 2026-11-24 `v0.7.0` 之后的发布起，发布说明改为中英文简要说明，取代 `v0.5.0 ~ v0.7.0` 的纯英文详述格式）：
+本仓库形成了一致的标准发布流程（自 `v0.7.0` 之后的发布起，发布说明采用中英文简要说明）：
 
 1. **同步版本号与更新日志**
    - 统一更新以下 6 个文件中的版本号：
@@ -44,7 +46,6 @@ type: other
    - `npm run test:ew-layout`
    - `node dist/workflow-cli.js skill validate --all`
    - `npm pack --dry-run`（核对 tarball 文件列表与解包体积）
-   - 按需执行 `npm run test:release-gate-flow`
 
 3. **本地提交与打标**
    - 确认工作区仅含发版相关改动后提交：`chore: 发布 vX.Y.Z`
@@ -56,7 +57,7 @@ type: other
    - 发布 npm 包：`npm publish`（依赖 `package.json` 的 `prepack: "npm run build"`；注意 npm registry 在上传后可能提示异步处理延迟，即时查询 `npm view` 可能短时间仍返回上一版本）
    - 创建 GitHub Release：`gh release create vX.Y.Z --title "vX.Y.Z" --notes-file <scratch/vX.Y.Z-notes.md>`
      - 说明文件应写入工作区外部的临时目录或会话 `scratch/` 目录，避免在仓库内残留未跟踪文件。
-     - **Release Notes 格式（中英文简要说明）**：采用精简双语结构（取代 `v0.5.0 ~ v0.7.0` 的纯英文长文格式）：
+     - **Release Notes 格式（中英文简要说明）**：采用精简双语结构：
        - `## 中文说明`：3–5 条简洁要点概括核心变更，并附 1–2 行关键验证结果；
        - `## English Summary`：对应的 3–5 条简洁英文要点与精简 Verification 结论；
        - 保持简要可读，不堆砌冗长实现细节。

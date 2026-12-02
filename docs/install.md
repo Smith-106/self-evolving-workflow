@@ -63,7 +63,7 @@ evolve --help
 
 ## 3. 作为原生插件安装（Claude Code · Codex · Antigravity）
 
-除直接拷贝松散的 `skills/` 目录外，本仓库也内置三平台插件与 Marketplace 清单，并可通过 `evolve skill install --plugin` 生成或安装隔离的宿主插件包（自动排除非发布测试包 `release-gate`）。
+除直接拷贝松散的 `skills/` 目录外，本仓库也内置三平台插件与 Marketplace 清单，并可通过 `evolve skill install --plugin` 生成或安装隔离的宿主插件包。
 
 > **同步安装 `evolve` CLI**：Claude Code、Codex 与 Antigravity 的原生 `plugin install` 出于安全边界不会自动执行 `npm install -g` 或 `postinstall`。若先安装宿主插件，请确保全局已安装 CLI：`npm install -g self-evolving-workflow`（引导规则也会提示检查 `evolve --version`）。
 

@@ -677,7 +677,6 @@ test('Plugin install and export create host-valid bundles for claude, codex, and
     assert.ok(existsSync(join(agyDir, 'assets', 'logo.svg')));
     assert.ok(existsSync(join(agyDir, 'rules', 'AGENTS.md')));
     assert.ok(existsSync(join(agyDir, 'skills', 'ew-orchestrate', 'SKILL.md')));
-    assert.equal(existsSync(join(agyDir, 'skills', 'release-gate')), false);
     assert.ok(existsSync(join(agyDir, 'agents', 'workflow-planner.md')));
 
     // Claude plugin & marketplace layout
@@ -685,7 +684,6 @@ test('Plugin install and export create host-valid bundles for claude, codex, and
     const claudeManifest = JSON.parse(readFileSync(join(claudeDir, '.claude-plugin', 'plugin.json'), 'utf8'));
     assert.equal(claudeManifest.name, 'self-evolving-workflow');
     assert.ok(claudeManifest.skills.includes('./skills/ew-orchestrate'));
-    assert.equal(claudeManifest.skills.includes('./skills/release-gate'), false);
     const claudeMarket = JSON.parse(readFileSync(join(f.root, '.claude', 'plugins', '.claude-plugin', 'marketplace.json'), 'utf8'));
     assert.equal(claudeMarket.plugins[0].source, './self-evolving-workflow');
     const claudeInstructions = readFileSync(join(f.root, 'CLAUDE.md'), 'utf8');

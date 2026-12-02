@@ -45,8 +45,6 @@ const hosts = {
 const workflowTitle = 'Self-Evolving Workflow';
 const INSTALL_MANIFEST_VERSION = 'evolve-install-manifest/1.0';
 const retiredShippedSkills = new Set(['team-swarm']);
-// Keep in sync with skills/.npmignore (non-shipped test/example packages).
-const nonShippedSkills = new Set(['release-gate']);
 const instructionStartMarker = '<!-- evolve:instructions:start -->';
 const instructionEndMarker = '<!-- evolve:instructions:end -->';
 
@@ -344,7 +342,7 @@ export function workflowDocument(id: string, root?: string) {
 
 function shippedSkills() {
   return readdirSync(source, { withFileTypes: true })
-    .filter(item => item.isDirectory() && !nonShippedSkills.has(item.name))
+    .filter(item => item.isDirectory() && existsSync(join(source, item.name, 'SKILL.md')))
     .map(item => item.name)
     .sort();
 }
@@ -1526,7 +1524,7 @@ export function syncProjectSkills(
         if (!available.includes(name)) throw new InputError(`Project Skill package not found: skills/${name}`);
         return name;
       })
-    : available.filter(name => !nonShippedSkills.has(name));
+    : available;
   if (!selected.length) throw new InputError('No project Skill packages found to sync');
 
   const scope: InstallScope = options.scope ?? 'project';

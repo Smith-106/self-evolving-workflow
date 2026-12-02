@@ -452,8 +452,7 @@ test('Evolve installs selected Skills and their workflow files without replacing
 
   const workflows = JSON.parse(await evolve('skill', 'workflows'));
   assert.equal(new Set(workflows.map(workflow => workflow.id)).size, workflows.length);
-  assert.equal(workflows.some(item => item.id === 'release-gate'), false);
-  await assert.rejects(evolve('skill', 'install', '--skill', 'release-gate', '--yes'), /Choose a shipped Skill package/);
+  await assert.rejects(evolve('skill', 'install', '--skill', 'unknown-skill', '--yes'), /Choose a shipped Skill package/);
   const review = workflows.find(item => item.id === 'ew-odyssey-review');
   assert.equal(await evolve('skill', 'workflows', 'show', review.id), await readFile(join(root, review.path), 'utf8'));
   await assert.rejects(evolve('skill', 'workflows', 'show', '../AGENTS.md'), /Unknown workflow/);
