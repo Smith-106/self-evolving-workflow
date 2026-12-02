@@ -70,7 +70,7 @@ Target resolution and entry modes (`path`, `symptom/error`, `HEAD/staged`, `--al
 | G1 | Error, memory, and churn hotspots surveyed | S_SURVEY | — |
 | G2 | Shallow modules and seams audited (Deletion Test + 4 dependency categories) | S_AUDIT | — |
 | G3 | Orthogonal interfaces explored (`Design-It-Twice`) and target design decided | S_DESIGN | — |
-| G4 | Seam deepened, shallow tests replaced, boundary guardrails proven to bite, and verified | S_VERIFY | skip_fix |
+| G4 | Seam deepened, shallow tests replaced, boundary guardrails proven to bite, and verified | S_VERIFY | skip_fix \| no_candidates \| decision_deferred |
 | G5 | Architectural anti-patterns generalized | S_GENERALIZE | skip_generalize |
 | G6 | Discoveries triaged | S_DISCOVER | skip_generalize |
 | G7 | Learnings persisted (Wiki / episodic / Glossary / ADR) | S_RECORD | — |
@@ -176,7 +176,7 @@ Compare designs on **depth**, **locality**, and **seam placement**, and synthesi
 ## Generalize Source
 
 Shallow pass-through patterns, leaked internal seams, deep-import patterns bypassing entry points, and shallow unit tests that outlived their seams.
-**Discover routing:** fixable sibling shallow cluster or deep-import violation → `S_DEEPEN` (or `S_AUDIT` for new hotspot cluster) while `cross_phase_loops < max_loops` per [shared base](odyssey-base.md) `A_DISCOVER`.
+**Discover routing:** when `!skip_fix`, fixable sibling shallow cluster or deep-import violation → `S_DEEPEN` (or `S_AUDIT` for new hotspot cluster) while `cross_phase_loops < max_loops` per [shared base](odyssey-base.md) `A_DISCOVER`; otherwise (including when `skip_fix == true` or `decision_deferred`) record `phase: "issue"` and proceed to `S_RECORD`.
 
 ---
 

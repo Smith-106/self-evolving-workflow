@@ -23,6 +23,10 @@ contract:
       role: primary
       alias: planex-understanding
       required: false
+required_links:
+  - references/odyssey-base.md
+  - references/runtime-adapters.md
+  - references/odyssey-planex.md
 goal: true
 ---
 

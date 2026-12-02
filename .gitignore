@@ -10,3 +10,5 @@
 /.codex/hooks.json
 /.maestroignore
 *.tgz
+__pycache__/
+*.py[cod]

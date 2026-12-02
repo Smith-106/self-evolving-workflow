@@ -12,7 +12,7 @@ import { verifyEvolveHost } from './codex-evolve.mjs';
 
 const maestro = process.env.MAESTRO_REPLAY_CLI;
 assert.ok(maestro && isAbsolute(maestro), 'Set MAESTRO_REPLAY_CLI to the built Maestro JavaScript entry.');
-const memory = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const memory = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
 const execute = promisify(execFile);
 const codexEvolve = process.argv.includes('--codex-evolve');
 const root = await mkdtemp(join(tmpdir(), 'evolve-maestro-closeout-'));

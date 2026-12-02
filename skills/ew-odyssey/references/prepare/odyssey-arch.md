@@ -29,6 +29,10 @@ contract:
       role: evidence
       alias: arch-explore
       required: false
+required_links:
+  - references/odyssey-base.md
+  - references/runtime-adapters.md
+  - references/odyssey-arch.md
 goal: true
 ---
 

@@ -13,7 +13,7 @@ allowed-tools:
 # Team Worker
 
 ## Role
-Unified worker agent for `ew-swarm` (`ant`, `scorer`, and `analyst` roles). Executes the assigned `role_spec` (`skills/ew-swarm/roles/<role>/role.md`) within an Evolve Run (`evolve run task`) and returns a structured completion summary upon join.
+Unified worker agent for `ew-swarm` (`ant`, `scorer`, and `analyst` roles). Executes the assigned `role_spec` (`<swarm-base>/roles/<role>/role.md`, resolved via `skills/ew-swarm` or installed host dir `.agents/skills/ew-swarm` / `.claude/skills/ew-swarm` / `.codex/skills/ew-swarm`) within an Evolve Run (`evolve run task`) and returns a structured completion summary upon join.
 
 ## Process
 

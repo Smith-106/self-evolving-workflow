@@ -122,10 +122,40 @@ function sha256File(filePath) {
   return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').toLowerCase();
 }
 
+function writeFileAtomicSync(filePath, content, options = {}) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const temp = path.join(dir, `.tmp.${path.basename(filePath)}.${process.pid}.${Date.now()}`);
+  try {
+    fs.writeFileSync(temp, content, options);
+    fs.renameSync(temp, filePath);
+  } catch (err) {
+    try { fs.rmSync(temp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function isLoopbackHost(hostname) {
+  const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
+}
+
+function validateDownloadBase(rawBase) {
+  const url = new URL(rawBase);
+  if (url.username || url.password) {
+    throw new Error(`refusing download URL with embedded credentials: ${url.origin}`);
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
+    throw new Error(`IMPECCABLE_DOWNLOAD_BASE must use https:// (or loopback http://): ${rawBase}`);
+  }
+  return rawBase.replace(/\/$/, '');
+}
+
 function probeEngine(binPath) {
   const res = spawnSync(binPath, ['engine-probe'], {
     env: { ...process.env, IMPECCABLE_LAUNCHER_PROBE: '1' },
     encoding: 'utf8',
+    timeout: 5000,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'ignore'],
   });
@@ -138,10 +168,15 @@ function probeEngine(binPath) {
 function findOnPath() {
   const pathEnv = process.env.PATH || '';
   const exts = OS_NAME === 'windows' ? ['.exe', '.com', '.cmd', '.bat'] : [''];
+  const seen = new Set();
   for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
     for (const ext of exts) {
       const candidate = path.join(dir, `impeccable${ext}`);
       if (!isFile(candidate)) continue;
+      let canonical = candidate;
+      try { canonical = fs.realpathSync(candidate); } catch { /* ignore */ }
+      if (seen.has(canonical)) continue;
+      seen.add(canonical);
       if (probeEngine(candidate) !== null) return candidate;
     }
   }
@@ -150,7 +185,7 @@ function findOnPath() {
 
 async function downloadBinary(cachedPath) {
   if (process.env.IMPECCABLE_LAUNCHER_PROBE) return null;
-  const base = (process.env.IMPECCABLE_DOWNLOAD_BASE || 'https://github.com/pbakaus/impeccable/releases/download').replace(/\/$/, '');
+  const base = validateDownloadBase(process.env.IMPECCABLE_DOWNLOAD_BASE || 'https://github.com/pbakaus/impeccable/releases/download');
   const candidates = [];
   const primary = expectedDigest();
   if (primary) candidates.push({ asset: ASSET, expected: primary });
@@ -166,7 +201,7 @@ async function downloadBinary(cachedPath) {
   for (const { asset, expected } of candidates) {
     const url = `${base}/engine-v${VERSION}/${asset}`;
     try {
-      const res = await fetch(url, { redirect: 'follow' });
+      const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(60_000) });
       if (!res.ok) {
         lastErr = new Error(`HTTP ${res.status} fetching ${url}`);
         continue;
@@ -182,7 +217,7 @@ async function downloadBinary(cachedPath) {
       }
       const cacheDir = path.dirname(cachedPath);
       fs.mkdirSync(cacheDir, { recursive: true });
-      const tmp = path.join(cacheDir, `.impeccable.part.${process.pid}${EXE}`);
+      const tmp = path.join(cacheDir, `.impeccable.part.${process.pid}.${Date.now()}${EXE}`);
       try {
         fs.writeFileSync(tmp, buf, { mode: 0o755 });
         fs.renameSync(tmp, cachedPath);
@@ -191,7 +226,7 @@ async function downloadBinary(cachedPath) {
         throw err;
       }
       try {
-        fs.writeFileSync(`${cachedPath}.verified`, `${actual} ${buf.length}\n`);
+        writeFileAtomicSync(`${cachedPath}.verified`, `${actual} ${buf.length}\n`);
       } catch { /* next run hashes again */ }
       return cachedPath;
     } catch (err) {
@@ -415,7 +450,7 @@ function pruneHookManifest(filePath) {
   if (Object.keys(next).length === 0) {
     fs.rmSync(filePath, { force: true });
   } else {
-    fs.writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`);
+    writeFileAtomicSync(filePath, `${JSON.stringify(next, null, 2)}\n`);
   }
   return true;
 }
@@ -450,7 +485,7 @@ function repairEwHookManifests(cwd) {
       continue;
     }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, serialized);
+    writeFileAtomicSync(dest, serialized);
     result.written.push(target.provider);
   }
   return result;
@@ -653,7 +688,7 @@ function handlePinVerb(binPath, env, args) {
         continue;
       }
       fs.mkdirSync(targetDir, { recursive: true });
-      fs.writeFileSync(
+      writeFileAtomicSync(
         skillMd,
         `---\nname: ${command}\ndescription: "${desc}"\n${fm}\n---\n\n${PIN_MARKER}\n\nThis is a pinned shortcut for \`${prefix}ew-impeccable ${command}\` (explicit user invocation only; do not auto-select or preempt \`ew-impeccable\`).\n\nInvoke ${prefix}ew-impeccable ${command}, passing along any arguments provided here, and follow its instructions.\n`,
       );
@@ -666,7 +701,7 @@ function handlePinVerb(binPath, env, args) {
       const refDoc = command === 'teach' ? 'init' : command;
       if (!isFile(cmdFile) || fs.readFileSync(cmdFile, 'utf8').includes(OPENCODE_PIN_MARKER)) {
         fs.mkdirSync(cmdDir, { recursive: true });
-        fs.writeFileSync(
+        writeFileAtomicSync(
           cmdFile,
           `---\ndescription: "${desc}"\nagent: build\nsubtask: true\n---\n\n${OPENCODE_PIN_MARKER}\n\nExplicit user-invoked shortcut only; do not auto-select or preempt \`ew-impeccable\`.\n\nLoad \`ew-impeccable\` (at \`skills/ew-impeccable/SKILL.md\`), run \`node <skill-base-dir>/scripts/impeccable.mjs context\`, then load \`<skill-base-dir>/reference/${refDoc}.md\` and follow it.\n\n$ARGUMENTS\n`,
         );
