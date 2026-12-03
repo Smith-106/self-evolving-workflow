@@ -2,6 +2,24 @@
 
 All notable changes to `self-evolving-workflow` are documented in this file.
 
+## [0.9.1] - 2026-12-03
+
+### 中文说明
+
+- **隔离安装布局与按子项受管链接（PR #2）**：新增 `--host evolve`（`.evolve/skills` 与 `.evolve/agents`）与 `evolve skill link [apply|status|remove|hook]`，支持逐项链接、`.git/info/exclude` 局部排除、混合宿主防误覆写、`--agent-fallback hardlink` 断链识别、`--all-worktrees` 及本地 `post-checkout` / `post-merge` Git Hook 自动同步，并在受管 `AGENTS.md` 内置无 `evolve` CLI 静默激活守卫。
+- **项目级默认安装路径切换为 `.agents/`**：`--scope project` 省略 `--host` 时默认写入 `.agents/skills/`、`.agents/agents/`（`.md`）与 `AGENTS.md`（保留已有旧版 `skills/` 仓库的状态检测与升级兼容），同步修复 `ew-impeccable` 的 `impeccable.mjs` 对多宿主安装路径的 Hook/Context/Doctor 解析。
+- **测试夹具与回放提速（PR #3）**：在 `src/skill-replay.ts` 引入 `BlobCache` 与单次 `git rev-parse` 优化，为自动刷新注入 `EVOLVE_SKIP_CODEGRAPH_REFRESH=1`，并在 `test/evolve-workflow-support.mjs` 引入夹具模板缓存。
+- **文档与仓库门面精简优化**：更新 `docs/install.md` 并重构 `README.md` 首屏结构，突出核心能力、3 步快速开始、可折叠安装方式及全部 8 个工作流 Skill。
+- **验证**：`npm test` 全部 `171/171` 通过（0 失败 / 0 跳过）、`npm run test:ew-layout` 通过、`node dist/workflow-cli.js skill validate --all` `31/31` 通过、`npm pack --dry-run` `400` 个文件（打包 `5.7 MB` / 解包 `8.8 MB`）。
+
+### English Summary
+
+- **Isolated Layout & Managed Per-Entry Skill Links (PR #2)**: Added `--host evolve` (`.evolve/skills` + `.evolve/agents`) and `evolve skill link [apply|status|remove|hook]` with per-entry linking, `.git/info/exclude` isolation, mixed-host protection, `--agent-fallback hardlink` detach detection, `--all-worktrees` & local `post-checkout`/`post-merge` hooks, plus a silent CLI-availability guard in managed `AGENTS.md`.
+- **Default Project Install Target Switched to `.agents/`**: Omitting `--host` in `--scope project` now defaults to `.agents/skills/`, `.agents/agents/` (`.md`), and `AGENTS.md` while keeping detection/upgrade compatibility for existing legacy `skills/` installs; fixed `skills/ew-impeccable/scripts/impeccable.mjs` to resolve multi-host EW install paths for `hooks`, `context`, `doctor`, and `pin`.
+- **Replay & Test Fixture Speedup (PR #3)**: Added `BlobCache` and single `git rev-parse` in `src/skill-replay.ts`, `EVOLVE_SKIP_CODEGRAPH_REFRESH=1` across auto-refresh paths, and cached fixture templates in `test/evolve-workflow-support.mjs`.
+- **Docs & README Redesign**: Updated `docs/install.md` and streamlined `README.md` with a centered hero, capability table, 3-step quick start, collapsible advanced install options, and all 8 shipped workflow Skills.
+- **Verification**: `npm test` passed `171/171` (0 failed, 0 skipped), `npm run test:ew-layout` passed, `skill validate --all` passed `31/31`, and `npm pack --dry-run` produced `400` files (`5.7 MB` packed / `8.8 MB` unpacked).
+
 ## [0.9.0] - 2026-12-03
 
 ### 中文说明
