@@ -2,6 +2,24 @@
 
 All notable changes to `self-evolving-workflow` are documented in this file.
 
+## [0.9.0] - 2026-12-03
+
+### 中文说明
+
+- **Git 批读取、惰性分发与测试提速**：[src/workflow-skills.ts](src/workflow-skills.ts) 引入 `git ls-tree` 缓存与 `git cat-file --batch` 批读取，[src/upstream/tokenize.ts](src/upstream/tokenize.ts) 将 Jieba 词典改为惰性加载，配合 `src/cli/*` 动态导入优化，使 `skill validate ew-orchestrate` 从 `11,354 ms` 降至 `710 ms`（`16.0x`），全量 `npm test` 从 `1,081,433 ms` 提速至约 `214s`（`5.04x`）；新增 `skill validate --working-tree` 严格漂移门禁。
+- **核心模块深度解耦与环形依赖消除**：打破 `wiki.ts` / `wiki-ingest.ts` / `wiki-change.ts` 三角循环依赖；将原千行级大文件（`workflow-install`、`workflow-runtime`、`memory-history`、`knowledge-cli`、`workflow-cli`）拆分为 `src/install/*`、`src/runtime/*`（含只读解耦 [src/runtime/session-queries.ts](src/runtime/session-queries.ts)）、`src/history/*`、`src/cli/*` 与 [src/upstream/llm.ts](src/upstream/llm.ts)，保持对外导出与启动性能不变。
+- **全链路安全、SQLite 事务与 Windows 可靠性加固**：支持直接 Node 执行 npm JS shim（`shell: false`）、校验外部 CLI ID/Worktree 参数/HTTP Host 与 CSRF、`memoryModelSettings` 凭证外泄防护；[src/common.ts](src/common.ts) 增加 SQLite 嵌套 `SAVEPOINT` 支持，统一锁重试与 `writeJsonAtomic` / `writeTextAtomic` 原子写入，修复 `kb doctor`、`not_applicable` 反馈、语义游标与损坏作业/提醒文件隔离。
+- **工作流规格、脚本与打包测试完善**：补全全部 8 个 `ew-odyssey` `prepare/odyssey-*.md` 的 `required_links`，清理不存在的 `evolve capabilities` 引用并统一 `ew-companion` 边界及可重定位路径；加固 `ew-swarm` Python 控制器数值排序/UTF-8/脚本根路径约束与 `workflow-evolve` / `ew-impeccable` 脚本安全；将 `test/ew-layout.test.mjs` 收编进 `npm test`，移动 `@types/emscripten` 至 `devDependencies` 并同步全部插件清单。
+- **验证**：`npm test` 全部 `167/167` 通过（0 失败 / 0 跳过）、`npm run test:ew-layout` 通过、`skill validate --all` `31/31` 通过、`python -B skills/ew-swarm/scripts/test_aco.py` `97/97` 通过、`npm pack --dry-run` `394` 个文件（解包 `8.7 MB`）。
+
+### English Summary
+
+- **Git Batch Caching, Lazy CLI Dispatch & Test Speedup**: Added `git ls-tree` caching and `git cat-file --batch` streaming in `src/workflow-skills.ts`, lazy Jieba dictionary initialization in `src/upstream/tokenize.ts`, and lazy CLI subcommand loading across `src/cli/*`, speeding up `skill validate ew-orchestrate` by `16.0x` (`11,354 ms` -> `710 ms`) and full `npm test` by `5.04x` (`1,081,433 ms` -> ~`214s`), alongside a new `--working-tree` drift check in `skill validate`.
+- **Deep Module Decomposition & Cycle Removal**: Broke the 3-way circular dependency across `wiki*` modules and decomposed 4 oversized modules (`workflow-install`, `workflow-runtime`, `memory-history`, `knowledge-cli` + `workflow-cli`) into cohesive `src/install/*`, `src/runtime/*`, `src/history/*`, `src/cli/*`, and `src/upstream/llm.ts` packages while preserving public exports.
+- **Security, SQLite Transaction & Windows Reliability Hardening**: Unwrapped npm JS shims to `shell: false`, validated external session/model/worktree/skill IDs and HTTP Host/CORS headers, blocked project `baseUrl` API key exfiltration, added nested SQLite `SAVEPOINT` support in `src/common.ts`, centralized retryable locks and atomic writes, and isolated corrupt hook/reminder/retrospective records plus `kb doctor` / `not_applicable` accuracy.
+- **Workflow Specs, Scripts, Metadata & Tests**: Added `required_links` across all 8 `ew-odyssey` prepare specs, removed phantom `evolve capabilities` references, made cross-package links relocatable, hardened `ew-swarm`, `workflow-evolve`, and `ew-impeccable` scripts, integrated `test/ew-layout.test.mjs` into `npm test`, moved `@types/emscripten` to `devDependencies`, and synced `.antigravity-plugin/plugin.json`.
+- **Verification**: `npm test` passed `167/167` (0 failed, 0 skipped), `npm run test:ew-layout` passed, `skill validate --all` `31/31` passed, `python -B skills/ew-swarm/scripts/test_aco.py` `97/97` passed, `npm pack --dry-run` 394 files (8.7 MB unpacked).
+
 ## [0.8.3] - 2026-12-02
 
 ### 中文说明
