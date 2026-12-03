@@ -44,7 +44,7 @@ test('prune rejects manifest traversal before deleting any candidate, including 
   for (const candidate of cases) {
     await t.test(JSON.stringify(candidate), st => {
       const { project, run, manifest } = fixture(st);
-      const skills = join(project, 'skills');
+      const skills = join(project, '.agents', 'skills');
       const keep = join(project, 'keep-me');
       mkdirSync(join(skills, 'aaa-retired'), { recursive: true });
       mkdirSync(keep);
@@ -82,7 +82,7 @@ test('prune removes retired tracked packages and keeps shipped, custom and linke
   const { root, project, run, manifest } = fixture(t);
   const installed = run();
   assert.equal(installed.status, 0, installed.stdout + installed.stderr);
-  const skills = join(project, 'skills');
+  const skills = join(project, '.agents', 'skills');
   for (const name of ['old-skill', 'team-swarm', 'personal-skill']) {
     mkdirSync(join(skills, name));
     writeFileSync(join(skills, name, 'SKILL.md'), '# ' + name);

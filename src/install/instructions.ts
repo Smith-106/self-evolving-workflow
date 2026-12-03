@@ -22,7 +22,9 @@ import {
 export function isManagedTargetLinkedOnly(target: InstallTarget, root: string): boolean {
   const hasContainer = isManagedLinkContainer(target.skillsDir, root, 'skills')
     || isManagedLinkContainer(target.agentsDir, root, 'agents');
-  const hasHostLinks = Boolean(target.host && target.host !== 'evolve' && hasManagedLinksInHost(root, target.host));
+  const resolvedHost = target.host
+    ?? (resolve(target.skillsDir) === resolve(root, '.agents', 'skills') ? 'agy' : undefined);
+  const hasHostLinks = Boolean(resolvedHost && resolvedHost !== 'evolve' && hasManagedLinksInHost(root, resolvedHost));
   if (!hasContainer && !hasHostLinks) return false;
   return !hasEvolveSkillFiles(target.skillsDir, root)
     && !hasEvolveAgentFiles(target.agentsDir, target.host, root);

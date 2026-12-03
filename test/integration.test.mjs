@@ -443,11 +443,16 @@ test('Evolve installs selected Skills and their workflow files without replacing
 
   const installArgs = ['skill', 'install', '--scope', 'project', '--skill', 'ew-odyssey', '--yes'];
   const installed = JSON.parse(await evolve(...installArgs));
+  assert.equal(installed.skills_dir, join(root, '.agents', 'skills'));
+  assert.equal(installed.agents_dir, join(root, '.agents', 'agents'));
   assert.deepEqual(installed.installed, ['ew-orchestrate', 'ew-odyssey']);
   assert.ok(installed.workflows.some(item => item.id === 'ew-odyssey-review'));
+  await access(join(root, '.agents', 'skills', 'ew-orchestrate', 'SKILL.md'));
+  await access(join(root, '.agents', 'agents', 'workflow-planner.md'));
   const after = await readFile(guidance, 'utf8');
   assert.ok(after.startsWith(original));
   assert.match(after, /evolve search/);
+  assert.match(after, /\.agents\/skills\//);
   assert.deepEqual(JSON.parse(await evolve(...installArgs)).kept, installed.installed);
   assert.equal(await readFile(guidance, 'utf8'), after);
 
@@ -455,9 +460,9 @@ test('Evolve installs selected Skills and their workflow files without replacing
   assert.equal(new Set(workflows.map(workflow => workflow.id)).size, workflows.length);
   await assert.rejects(evolve('skill', 'install', '--skill', 'unknown-skill', '--yes'), /Choose a shipped Skill package/);
   const review = workflows.find(item => item.id === 'ew-odyssey-review');
-  assert.equal(await evolve('skill', 'workflows', 'show', review.id), await readFile(join(root, review.path), 'utf8'));
+  assert.equal(await evolve('skill', 'workflows', 'show', review.id), await readFile(join(root, '.agents', review.path), 'utf8'));
   await assert.rejects(evolve('skill', 'workflows', 'show', '../AGENTS.md'), /Unknown workflow/);
-  await mkdir(join(root, 'skills', 'ew-swarm'));
+  await mkdir(join(root, '.agents', 'skills', 'ew-swarm'), { recursive: true });
   await assert.rejects(evolve('skill', 'install', '--skill', 'ew-swarm', '--yes'), /no SKILL.md/);
 
   const home = await temp(t);
@@ -611,6 +616,80 @@ test('Evolve update auto-detects project and user skills/plugins and supports qu
   assert.equal(userPlugin.skills.targets.length, 0);
   assert.deepEqual(userPlugin.plugins.installed, ['user:agy']);
   await access(join(home, '.gemini', 'config', 'plugins', 'self-evolving-workflow', 'plugin.json'));
+});
+
+test('Project scope without --host defaults to .agents/ while preserving legacy skills/ status and upgrade', async t => {
+  const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
+  const runJson = async (cwd, ...args) => JSON.parse(
+    (await run(process.execPath, [workflowCli, ...args], { cwd, encoding: 'utf8' })).stdout,
+  );
+
+  // 1. Fresh project without --host reports and installs into .agents/skills/, .agents/agents/, AGENTS.md.
+  const freshRoot = await temp(t);
+  const initialStatus = await runJson(freshRoot, 'skill', 'status', '--scope', 'project');
+  assert.equal(initialStatus.targets.length, 1);
+  assert.equal(initialStatus.targets[0].skills_dir, join(freshRoot, '.agents', 'skills'));
+  assert.equal(initialStatus.targets[0].agents_dir, join(freshRoot, '.agents', 'agents'));
+  assert.equal(initialStatus.targets[0].instructions, join(freshRoot, 'AGENTS.md'));
+
+  const updatedFresh = await runJson(freshRoot, 'update', '--scope', 'project');
+  assert.equal(updatedFresh.skills.targets.length, 1);
+  assert.equal(updatedFresh.skills.targets[0].skills_dir, join(freshRoot, '.agents', 'skills'));
+  await access(join(freshRoot, '.agents', 'skills', 'ew-knowledge', 'SKILL.md'));
+  await access(join(freshRoot, '.agents', 'agents', 'workflow-planner.md'));
+  assert.match(await readFile(join(freshRoot, 'AGENTS.md'), 'utf8'), /\.agents\/skills\//);
+  assert.equal((await runJson(freshRoot, 'skill', 'status', '--scope', 'project')).targets.length, 1);
+
+  // 2. Existing legacy root skills/ installation stays detectable and upgradable via skill upgrade & evolve update.
+  const legacyRoot = await temp(t);
+  const legacySkillsDir = join(legacyRoot, 'skills');
+  await mkdir(join(legacySkillsDir, 'ew-knowledge'), { recursive: true });
+  await writeFile(join(legacySkillsDir, 'ew-knowledge', 'SKILL.md'), '---\nname: ew-knowledge\nversion: 0.0.1\n---\nstale\n');
+  await mkdir(join(legacySkillsDir, 'team-swarm'), { recursive: true });
+  await writeFile(join(legacySkillsDir, 'team-swarm', 'SKILL.md'), '---\nname: team-swarm\n---\n');
+  await mkdir(join(legacyRoot, '.evolve'), { recursive: true });
+  await writeFile(join(legacyRoot, '.evolve', 'install-manifest.json'), JSON.stringify({
+    schema_version: 'evolve-install-manifest/1.0',
+    targets: {
+      [legacySkillsDir]: {
+        scope: 'project',
+        host: null,
+        skills_dir: legacySkillsDir,
+        agents_dir: join(legacyRoot, 'agents'),
+        instructions: join(legacyRoot, 'AGENTS.md'),
+        updated_at: '2026-01-01T00:00:00.000Z',
+        package_version: '0.1.0',
+        skills: {
+          'ew-knowledge': { version: '0.0.1', sha256: 'stale', installed_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z' },
+          'team-swarm': { version: '0.1.0', sha256: 'old', installed_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z' },
+        },
+      },
+    },
+  }));
+
+  const legacyStatus = await runJson(legacyRoot, 'skill', 'status', '--scope', 'project');
+  assert.equal(legacyStatus.targets.length, 1);
+  assert.equal(legacyStatus.targets[0].skills_dir, legacySkillsDir);
+  assert.equal(legacyStatus.targets[0].skills.find(item => item.name === 'ew-knowledge').status, 'outdated');
+  assert.equal(legacyStatus.targets[0].skills.find(item => item.name === 'team-swarm').status, 'retired');
+
+  const upgradedLegacy = await runJson(legacyRoot, 'skill', 'upgrade', '--scope', 'project', '--prune', '--yes');
+  assert.equal(upgradedLegacy.skills_dir, legacySkillsDir);
+  assert.ok(upgradedLegacy.upgraded.includes('ew-knowledge'));
+  assert.deepEqual(upgradedLegacy.pruned, ['team-swarm']);
+  await assert.rejects(access(join(legacyRoot, '.agents', 'skills')), { code: 'ENOENT' });
+
+  await writeFile(join(legacySkillsDir, 'ew-knowledge', 'SKILL.md'), 'stale again\n');
+  const home = await temp(t);
+  const updatedLegacy = JSON.parse((await run(
+    process.execPath,
+    [workflowCli, 'update'],
+    { cwd: legacyRoot, encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: join(home, '.codex'), CLAUDE_CONFIG_DIR: join(home, '.claude') } },
+  )).stdout);
+  assert.equal(updatedLegacy.mode, 'detected');
+  assert.deepEqual(updatedLegacy.scopes, ['project']);
+  assert.ok(updatedLegacy.skills.upgraded.includes('ew-knowledge'));
+  assert.equal((await runJson(legacyRoot, 'skill', 'status', '--scope', 'project')).targets[0].summary.outdated, 0);
 });
 
 test('completion harvesting preserves evidence and records zero-candidate receipts', async t => {

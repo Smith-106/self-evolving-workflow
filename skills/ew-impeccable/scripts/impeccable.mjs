@@ -30,9 +30,9 @@ const ASSET = `impeccable-${TARGET}${EXE}`;
 const VERSION = fs.existsSync(VERSION_PATH) ? fs.readFileSync(VERSION_PATH, 'utf8').trim() : '';
 
 const EW_HOOK_MARKERS = [
-  'skills/ew-impeccable/scripts/impeccable',
-  'skills/ew-impeccable/scripts/hook.mjs',
-  'skills/ew-impeccable/scripts/hook-before-edit.mjs',
+  'ew-impeccable/scripts/impeccable',
+  'ew-impeccable/scripts/hook.mjs',
+  'ew-impeccable/scripts/hook-before-edit.mjs',
   'skills/impeccable/scripts/impeccable',
   'skills/impeccable/scripts/hook.mjs',
   'skills/impeccable/scripts/hook-before-edit.mjs',
@@ -287,13 +287,34 @@ function hasStandardImpeccableSkill(cwd) {
   return roots.some((dir) => fs.existsSync(path.join(cwd, dir, 'skills', 'impeccable')));
 }
 
+function resolveEwSkillRel(cwd) {
+  const relFromCwd = normalizeSeparators(path.relative(cwd, SKILL_DIR));
+  if (
+    relFromCwd
+    && relFromCwd !== '.'
+    && !relFromCwd.startsWith('../')
+    && !path.isAbsolute(relFromCwd)
+    && fs.existsSync(path.join(cwd, relFromCwd, 'SKILL.md'))
+  ) {
+    return relFromCwd;
+  }
+  const candidates = [
+    '.agents/skills/ew-impeccable',
+    '.evolve/skills/ew-impeccable',
+    '.codex/skills/ew-impeccable',
+    '.claude/skills/ew-impeccable',
+    'skills/ew-impeccable',
+  ];
+  return candidates.find((rel) => fs.existsSync(path.join(cwd, rel, 'SKILL.md'))) || null;
+}
+
 function windowsHookCommand(relLauncher, verb) {
   const shim = `"${relLauncher.replaceAll('/', '\\')}.cmd"`;
   return `cmd /c if exist ${shim} ${shim} ${verb}`;
 }
 
 function ewHookTargets(cwd) {
-  const relLauncher = 'skills/ew-impeccable/scripts/impeccable';
+  const relLauncher = `${resolveEwSkillRel(cwd) || '.agents/skills/ew-impeccable'}/scripts/impeccable`;
   const claudeCmd = `"\${CLAUDE_PROJECT_DIR}/${relLauncher}" hook`;
   const localCmd = `"${relLauncher}" hook`;
   const winCmd = windowsHookCommand(relLauncher, 'hook');
@@ -506,7 +527,7 @@ function findWiredEwProviders(cwd) {
 function handleHooksVerb(binPath, env, args) {
   const cwd = process.cwd();
   const action = (args[0] || 'status').toLowerCase();
-  if (hasStandardImpeccableSkill(cwd) || !fs.existsSync(path.join(cwd, 'skills', 'ew-impeccable'))) {
+  if (hasStandardImpeccableSkill(cwd) || !resolveEwSkillRel(cwd)) {
     const res = spawnSync(binPath, ['hooks', ...args], { env, stdio: 'inherit', windowsHide: true });
     return res.status ?? 1;
   }
@@ -569,7 +590,7 @@ function handleContextVerb(binPath, env, args) {
   let stdout = res.stdout || '';
   if (res.stderr) process.stderr.write(res.stderr);
 
-  if ((res.status ?? 1) === 0 && !hasStandardImpeccableSkill(cwd) && fs.existsSync(path.join(cwd, 'skills', 'ew-impeccable'))) {
+  if ((res.status ?? 1) === 0 && !hasStandardImpeccableSkill(cwd) && resolveEwSkillRel(cwd)) {
     const shared = readJsonSafe(path.join(cwd, '.impeccable', 'config.json'));
     const local = readJsonSafe(path.join(cwd, '.impeccable', 'config.local.json'));
     const enabled = shared?.hook?.enabled !== false && local?.hook?.enabled !== false;
@@ -603,7 +624,7 @@ function handleDoctorVerb(binPath, env, args) {
     (res.status ?? 1) === 0
     && args.includes('--json')
     && !hasStandardImpeccableSkill(cwd)
-    && fs.existsSync(path.join(cwd, 'skills', 'ew-impeccable'))
+    && resolveEwSkillRel(cwd)
     && findWiredEwProviders(cwd).length > 0
   ) {
     try {
@@ -696,6 +717,7 @@ function handlePinVerb(binPath, env, args) {
       created++;
     }
     if (fs.existsSync(path.join(root, '.opencode'))) {
+      const skillRel = resolveEwSkillRel(root) || '.agents/skills/ew-impeccable';
       const cmdDir = path.join(root, '.opencode', 'commands');
       const cmdFile = path.join(cmdDir, `impeccable-${command}.md`);
       const refDoc = command === 'teach' ? 'init' : command;
@@ -703,7 +725,7 @@ function handlePinVerb(binPath, env, args) {
         fs.mkdirSync(cmdDir, { recursive: true });
         writeFileAtomicSync(
           cmdFile,
-          `---\ndescription: "${desc}"\nagent: build\nsubtask: true\n---\n\n${OPENCODE_PIN_MARKER}\n\nExplicit user-invoked shortcut only; do not auto-select or preempt \`ew-impeccable\`.\n\nLoad \`ew-impeccable\` (at \`skills/ew-impeccable/SKILL.md\`), run \`node <skill-base-dir>/scripts/impeccable.mjs context\`, then load \`<skill-base-dir>/reference/${refDoc}.md\` and follow it.\n\n$ARGUMENTS\n`,
+          `---\ndescription: "${desc}"\nagent: build\nsubtask: true\n---\n\n${OPENCODE_PIN_MARKER}\n\nExplicit user-invoked shortcut only; do not auto-select or preempt \`ew-impeccable\`.\n\nLoad \`ew-impeccable\` (at \`${skillRel}/SKILL.md\`), run \`node <skill-base-dir>/scripts/impeccable.mjs context\`, then load \`<skill-base-dir>/reference/${refDoc}.md\` and follow it.\n\n$ARGUMENTS\n`,
         );
         process.stdout.write(`  + ${cmdFile}\n`);
         created++;

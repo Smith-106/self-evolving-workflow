@@ -196,7 +196,7 @@ export function workflowDocuments(root?: string): WorkflowDocument[] {
   const resolvedRoot = resolve(root);
   const seen = new Set(base.map(item => item.id));
   const extra: WorkflowDocument[] = [];
-  for (const relRoot of ['skills', '.evolve/skills']) {
+  for (const relRoot of ['skills', '.evolve/skills', '.agents/skills']) {
     const projectSkillsDir = join(resolvedRoot, relRoot);
     if (!existsSync(projectSkillsDir)) continue;
     for (const entry of readdirSync(projectSkillsDir, { withFileTypes: true })) {
@@ -291,6 +291,19 @@ export function projectRootTarget(root: string): InstallTarget {
     agentsDir: join(root, 'agents'),
     instructions: join(root, 'AGENTS.md'),
     skillsLabel: 'skills/',
+    installBase: root,
+  };
+}
+
+export function projectDefaultTarget(root: string): InstallTarget {
+  const target = join(root, '.agents');
+  return {
+    host: undefined,
+    target,
+    skillsDir: join(target, 'skills'),
+    agentsDir: join(target, 'agents'),
+    instructions: join(root, 'AGENTS.md'),
+    skillsLabel: '.agents/skills/',
     installBase: root,
   };
 }
