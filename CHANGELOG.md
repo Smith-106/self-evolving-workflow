@@ -2,6 +2,22 @@
 
 All notable changes to `self-evolving-workflow` are documented in this file.
 
+## [0.9.2] - 2026-12-03
+
+### 中文说明
+
+- **Antigravity `/swarm` 宿主适配器升级**：更新 `skills/ew-swarm/references/host-adapters.md`，补全首轮创建与延迟板面工具规则、`open_board` 输出、小写成员名映射与 `tasks` 分片批量派发、`narrator` / `monitor` 共存与 `[done]` 结束信号、`channels` 分区、**blind-scorer 禁发 `self_score` 的板面隔离**、`swarm_wait{since}` 游标等待、`#seq` 引用、`fork` 边界、`swarm{action:"model"}` 原地配额切换及跨轮 `kill` 前落地策略。
+- **跨宿主通用 `ew-swarm` 编排与 Worker Brief 契约优化**：升级 `team-coordination.md`、`swarm-protocol.md`、`roles/coordinator/*` 与 `agents/team-worker.md`，明确 Coordinator 只编排判断不亲自探索/评分、按独立分支数精简 `n_ants`、优先推荐可验证评分、为 `ant`/`scorer`/`analyst` 补全自包含稀疏指针载荷（`role_read_cmd`、`output_path`、`workspace_mode`、`knowledge_reads_path`、`must_not_touch`、`done_criteria`），并为 Phase 0–4 增加 `Done when` 检查条件。
+- **Skill 元数据与角色规范对齐**：清理 `skills/ew-swarm/SKILL.md` 在 `disable-model-invocation: true` 下残留的 `Triggers on ...` 描述并将 Skill 版本更新至 `0.6.1`，同步对齐 `ant` / `scorer` / `analyst` 角色边界与 `swarm-config-template.json` 的跨宿主工具提示。
+- **验证**：通过 `npm test`（含 `npm run build` 与全量 `test/*.test.mjs`）、`npm run test:ew-layout`、`python -B skills/ew-swarm/scripts/test_aco.py`（97/97）、`node dist/workflow-cli.js skill validate --all`（31/31）及 `npm pack --dry-run`（`400` 个文件，打包 `5.7 MB` / 解包 `8.9 MB`）校验。
+
+### English Summary
+
+- **Antigravity `/swarm` Host Adapter Upgrade**: Updated `skills/ew-swarm/references/host-adapters.md` with Turn-1 delayed board tool handling, `open_board` output, lowercase handle mapping and `tasks` sharded batch dispatch, `narrator` / `monitor` coexistence and `[done]` termination posts, `channels` isolation, **blind-scorer board hygiene (keeping `self_score` off shared channels)**, `swarm_wait{since}` cursor discipline, `#seq` pointers, `fork` constraints, in-place `swarm{action:"model"}` quota switching, and workspace landing before `kill`.
+- **Harness-Neutral Orchestration & Self-Contained Briefs**: Upgraded `team-coordination.md`, `swarm-protocol.md`, `roles/coordinator/*`, and `agents/team-worker.md` to enforce coordinator-worker separation, lean branch-matched `n_ants` sizing, verified-first scoring, complete sparse-pointer payloads (`role_read_cmd`, `output_path`, `workspace_mode`, `knowledge_reads_path`, `must_not_touch`, `done_criteria`), and checkable `Done when` criteria across Phases 0–4.
+- **Skill Metadata & Role Spec Alignment**: Stripped `Triggers on ...` from `skills/ew-swarm/SKILL.md` (`disable-model-invocation: true`), bumped the Skill version to `0.6.1`, aligned `ant` / `scorer` / `analyst` boundaries, and neutralized `tools_hint` in `swarm-config-template.json`.
+- **Verification**: Verified with `npm test` (`npm run build` + `test/*.test.mjs`), `npm run test:ew-layout`, `python -B skills/ew-swarm/scripts/test_aco.py` (`97/97`), `node dist/workflow-cli.js skill validate --all` (`31/31`), and `npm pack --dry-run` (`400` files, `5.7 MB` packed / `8.9 MB` unpacked).
+
 ## [0.9.1] - 2026-12-03
 
 ### 中文说明
