@@ -29,6 +29,10 @@ evolve skill install --scope project --host agy --yes
 # 或导出/安装为各宿主原生插件包（Claude Code / Codex / Antigravity）
 evolve skill install --plugin --scope project --host all --yes
 
+# 或指定在 evolve 隔离目录中安装 Skill（团队协作推荐，配合本机按子项软链接与 .git/info/exclude）
+evolve skill install --scope project --host evolve --yes
+evolve skill link --host agy --install-hook
+
 # 快速安装 / 一键自动检测并更新已安装的项目级与用户级 Skill 及插件（默认含 --upgrade --prune --yes）
 evolve update
 

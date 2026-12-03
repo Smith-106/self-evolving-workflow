@@ -3,19 +3,22 @@ import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { InputError, RM_RETRY_OPTIONS, sha256Hex, stripBom } from '../common.js';
 import { stageAndSyncDirectory, updateSkillRecord, validateInstallDirectory } from './fs-sync.js';
+import { isRegularDirectory } from './link-git.js';
+import { isManagedLinkContainer, isManagedLinkEntry } from './links.js';
 import {
   agentsSource,
   bundlePackageVersion,
   shippedAgents,
-  type InstallHost,
+  type InstallScope,
   type InstallSkillsOptions,
   type InstallTarget,
   type InstalledSkillRecord,
+  type ProjectInstallHost,
   type SkillInstallStatus,
   type TargetManifestRecord,
 } from './targets.js';
 
-export function agentFileExtension(host: InstallHost | undefined): '.toml' | '.md' {
+export function agentFileExtension(host: ProjectInstallHost | undefined): '.toml' | '.md' {
   return host === 'codex' ? '.toml' : '.md';
 }
 
@@ -67,7 +70,7 @@ export function parseAgentMarkdown(raw: string, sourceLabel = 'agent markdown') 
   return { frontmatter, tools, body };
 }
 
-export function renderAgentForHost(name: string, host: InstallHost | undefined) {
+export function renderAgentForHost(name: string, host: ProjectInstallHost | undefined) {
   const sourcePath = join(agentsSource, `${name}.md`);
   const raw = readFileSync(sourcePath, 'utf8');
   const { frontmatter, tools, body } = parseAgentMarkdown(raw, sourcePath);
@@ -108,6 +111,8 @@ export function installAgentsToTarget(
   existingAgents: Record<string, InstalledSkillRecord>,
   now: string,
   options: InstallSkillsOptions,
+  scope: InstallScope = 'project',
+  projectRoot?: string,
 ) {
   const agents = shippedAgents();
   const agentsDir = target.agentsDir;
@@ -119,6 +124,10 @@ export function installAgentsToTarget(
 
   if (!agents.length) {
     return { agents, agents_dir: agentsDir, installed, upgraded, kept, pruned, records: agentRecords };
+  }
+
+  if (scope === 'project' && projectRoot && isManagedLinkContainer(agentsDir, projectRoot, 'agents')) {
+    return { agents, agents_dir: agentsDir, installed, upgraded, kept: [...agents], pruned, records: agentRecords };
   }
 
   if (resolve(agentsDir) === resolve(agentsSource)) {
@@ -136,6 +145,10 @@ export function installAgentsToTarget(
   for (const name of agents) {
     const rendered = renderAgentForHost(name, target.host);
     const dest = join(agentsDir, rendered.fileName);
+    if (scope === 'project' && projectRoot && isManagedLinkEntry(dest, projectRoot, 'agents')) {
+      kept.push(name);
+      continue;
+    }
     const destInfo = lstatSync(dest, { throwIfNoEntry: false });
 
     if (destInfo?.isSymbolicLink()) throw new InputError('Use a regular agent file: ' + dest);
@@ -174,6 +187,7 @@ export function installAgentsToTarget(
         throw new InputError('Invalid Agent name in install manifest: ' + name);
       }
       const dest = resolve(agentsDir, `${name}${ext}`);
+      if (scope === 'project' && projectRoot && isManagedLinkEntry(dest, projectRoot, 'agents')) continue;
       const info = lstatSync(dest, { throwIfNoEntry: false });
       if (info && !info.isSymbolicLink() && info.isFile()) {
         rmSync(dest, { force: true, ...RM_RETRY_OPTIONS });
@@ -186,7 +200,12 @@ export function installAgentsToTarget(
   return { agents, agents_dir: agentsDir, installed, upgraded, kept, pruned, records: agentRecords };
 }
 
-export function targetAgentStatuses(target: InstallTarget, record: TargetManifestRecord | undefined): SkillInstallStatus[] {
+export function targetAgentStatuses(
+  target: InstallTarget,
+  record: TargetManifestRecord | undefined,
+  scope: InstallScope = 'project',
+  root?: string,
+): SkillInstallStatus[] {
   const shipped = shippedAgents();
   const shippedSet = new Set(shipped);
   const trackedAgents = record?.agents ?? {};
@@ -194,7 +213,9 @@ export function targetAgentStatuses(target: InstallTarget, record: TargetManifes
   const names = [...new Set([...shipped, ...Object.keys(trackedAgents)])].sort();
   return names.flatMap((name): SkillInstallStatus[] => {
     const dest = join(target.agentsDir, `${name}${ext}`);
-    const onDisk = existsSync(dest);
+    const info = lstatSync(dest, { throwIfNoEntry: false });
+    const isManagedHardlink = scope === 'project' && Boolean(root) && isManagedLinkEntry(dest, root!, 'agents');
+    const onDisk = Boolean(info && !info.isSymbolicLink() && info.isFile() && !isManagedHardlink);
     const tracked = trackedAgents[name];
     if (!shippedSet.has(name)) {
       if (!onDisk && !tracked) return [];
@@ -226,11 +247,20 @@ export function targetAgentStatuses(target: InstallTarget, record: TargetManifes
   });
 }
 
-export function hasEvolveAgentFiles(agentsDir: string, host: InstallHost | undefined): boolean {
-  if (!existsSync(agentsDir)) return false;
+export function hasEvolveAgentFiles(
+  agentsDir: string,
+  host: ProjectInstallHost | undefined,
+  root?: string,
+): boolean {
+  if (!isRegularDirectory(agentsDir)) return false;
+  if (root && isManagedLinkContainer(agentsDir, root, 'agents')) return false;
   const ext = agentFileExtension(host);
   for (const name of shippedAgents()) {
-    if (existsSync(join(agentsDir, `${name}${ext}`))) return true;
+    const dest = join(agentsDir, `${name}${ext}`);
+    const info = lstatSync(dest, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink() || !info.isFile()) continue;
+    if (root && isManagedLinkEntry(dest, root, 'agents')) continue;
+    return true;
   }
   return false;
 }

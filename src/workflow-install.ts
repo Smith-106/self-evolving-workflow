@@ -6,6 +6,7 @@ export {
   workflowDocuments,
   workflowDocument,
   type InstallHost,
+  type ProjectInstallHost,
   type InstallSkillsOptions,
   type PluginInstallOptions,
   type UpdateOptions,

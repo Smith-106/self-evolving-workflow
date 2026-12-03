@@ -1,9 +1,11 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EVOLVE_DIR, InputError, evolveDir, stripBom } from '../common.js';
 import { workflowName } from '../workflow-names.js';
+import { isRegularDirectory } from './link-git.js';
+import { isManagedLinkContainer, isManagedLinkEntry } from './links.js';
 
 export const bundle = fileURLToPath(new URL('../../', import.meta.url));
 export const source = join(bundle, 'skills');
@@ -47,6 +49,7 @@ export const instructionEndMarker = '<!-- evolve:instructions:end -->';
 
 export type InstallScope = 'project' | 'user';
 export type InstallHost = keyof typeof hosts;
+export type ProjectInstallHost = InstallHost | 'evolve';
 export const installHosts = Object.keys(hosts) as InstallHost[];
 
 export interface InstallOptions {
@@ -106,7 +109,7 @@ export interface InstalledSkillRecord {
 
 export interface TargetManifestRecord {
   scope: InstallScope;
-  host: InstallHost | null;
+  host: ProjectInstallHost | null;
   skills_dir: string;
   agents_dir?: string;
   instructions: string;
@@ -137,7 +140,7 @@ export interface InstallManifest {
 }
 
 export interface InstallTarget {
-  host: InstallHost | undefined;
+  host: ProjectInstallHost | undefined;
   target: string;
   skillsDir: string;
   agentsDir: string;
@@ -190,26 +193,29 @@ export function workflowDocuments(root?: string): WorkflowDocument[] {
   const skills = shippedSkills();
   const base = documents.filter(item => skills.includes(item.path.split('/')[1]));
   if (!root || resolve(root) === resolve(bundle)) return base;
-  const projectSkillsDir = join(resolve(root), 'skills');
-  if (!existsSync(projectSkillsDir)) return base;
+  const resolvedRoot = resolve(root);
   const seen = new Set(base.map(item => item.id));
   const extra: WorkflowDocument[] = [];
-  for (const entry of readdirSync(projectSkillsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const rel = `skills/${entry.name}/SKILL.md`;
-    if (existsSync(join(resolve(root), rel)) && !seen.has(entry.name)) {
-      seen.add(entry.name);
-      extra.push({ id: entry.name, path: rel });
-    }
-    if (entry.name === 'ew-orchestrate') {
-      const stepsDir = join(projectSkillsDir, 'ew-orchestrate', 'steps');
-      if (!existsSync(stepsDir)) continue;
-      for (const step of readdirSync(stepsDir, { withFileTypes: true })) {
-        if (!step.isDirectory()) continue;
-        const stepRel = `skills/ew-orchestrate/steps/${step.name}/SKILL.md`;
-        if (existsSync(join(resolve(root), stepRel)) && !seen.has(step.name)) {
-          seen.add(step.name);
-          extra.push({ id: step.name, path: stepRel });
+  for (const relRoot of ['skills', '.evolve/skills']) {
+    const projectSkillsDir = join(resolvedRoot, relRoot);
+    if (!existsSync(projectSkillsDir)) continue;
+    for (const entry of readdirSync(projectSkillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const rel = `${relRoot}/${entry.name}/SKILL.md`;
+      if (existsSync(join(resolvedRoot, rel)) && !seen.has(entry.name)) {
+        seen.add(entry.name);
+        extra.push({ id: entry.name, path: rel });
+      }
+      if (entry.name === 'ew-orchestrate') {
+        const stepsDir = join(projectSkillsDir, 'ew-orchestrate', 'steps');
+        if (!existsSync(stepsDir)) continue;
+        for (const step of readdirSync(stepsDir, { withFileTypes: true })) {
+          if (!step.isDirectory()) continue;
+          const stepRel = `${relRoot}/ew-orchestrate/steps/${step.name}/SKILL.md`;
+          if (existsSync(join(resolvedRoot, stepRel)) && !seen.has(step.name)) {
+            seen.add(step.name);
+            extra.push({ id: step.name, path: stepRel });
+          }
         }
       }
     }
@@ -263,6 +269,20 @@ export function parseInstallHosts(value: string): InstallHost[] {
   return installHosts.filter(host => selected.includes(host));
 }
 
+export function parseInstallTargets(value: string, scope: InstallScope): ProjectInstallHost[] {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'all') return [...installHosts];
+  const selected = normalized.split(',').map(item => item.trim()).filter(Boolean);
+  if (scope === 'user' && selected.includes('evolve')) {
+    throw new InputError('Host "evolve" (.evolve/skills) is only supported for project scope');
+  }
+  const allowed: readonly ProjectInstallHost[] = scope === 'project' ? ['evolve', ...installHosts] : installHosts;
+  if (!selected.length || selected.some(host => !allowed.includes(host as ProjectInstallHost))) {
+    throw new InputError(`Choose ${allowed.join(', ')} or all`);
+  }
+  return allowed.filter(host => selected.includes(host));
+}
+
 export function projectRootTarget(root: string): InstallTarget {
   return {
     host: undefined,
@@ -271,6 +291,19 @@ export function projectRootTarget(root: string): InstallTarget {
     agentsDir: join(root, 'agents'),
     instructions: join(root, 'AGENTS.md'),
     skillsLabel: 'skills/',
+    installBase: root,
+  };
+}
+
+export function projectEvolveTarget(root: string): InstallTarget {
+  const target = evolveDir(root);
+  return {
+    host: 'evolve',
+    target,
+    skillsDir: join(target, 'skills'),
+    agentsDir: join(target, 'agents'),
+    instructions: join(root, 'AGENTS.md'),
+    skillsLabel: '.evolve/skills/',
     installBase: root,
   };
 }
@@ -326,10 +359,23 @@ export function scopeAndHost(root: string, scope: InstallScope, host: InstallHos
   };
 }
 
-export function hasEvolveSkillFiles(skillsDir: string): boolean {
-  if (!existsSync(skillsDir)) return false;
+export function resolveScopeTarget(root: string, scope: InstallScope, host: ProjectInstallHost): InstallTarget {
+  if (host === 'evolve') {
+    if (scope !== 'project') throw new InputError('Host "evolve" (.evolve/skills) is only supported for project scope');
+    return projectEvolveTarget(root);
+  }
+  return scopeAndHost(root, scope, host);
+}
+
+export function hasEvolveSkillFiles(skillsDir: string, root?: string): boolean {
+  if (!isRegularDirectory(skillsDir)) return false;
+  if (root && isManagedLinkContainer(skillsDir, root, 'skills')) return false;
   for (const name of [...shippedSkills(), ...retiredShippedSkills]) {
-    if (existsSync(join(skillsDir, name, 'SKILL.md'))) return true;
+    const dest = join(skillsDir, name);
+    const info = lstatSync(dest, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+    if (root && isManagedLinkEntry(dest, root, 'skills')) continue;
+    if (existsSync(join(dest, 'SKILL.md'))) return true;
   }
   return false;
 }

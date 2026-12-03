@@ -76,7 +76,7 @@ export async function handleSessionOrRunCommand(
           mutation(),
           { boundaryContract, goals, policy },
         );
-        if (existsSync(join(root, '.git'))) {
+        if (process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH !== '1' && existsSync(join(root, '.git'))) {
           try {
             const { CodeGraph } = await import('../code.js');
             await new CodeGraph(root).refresh();

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { evolvePath, InputError } from '../common.js';
+import { syncConfiguredSkillLinks } from '../install/links.js';
 import { agentIdentifier, type WorktreeInfo, type WorktreeSpec } from './types.js';
 
 export interface GitWorktreeEntry {
@@ -117,6 +118,12 @@ export class WorktreeManager {
       runGit(['worktree', 'add', '-b', branch, targetPath, baseRef], repoRoot);
     }
 
+    const linkSync = syncConfiguredSkillLinks(targetPath);
+    const linkWarnings = linkSync?.warnings ?? [];
+    for (const warning of linkWarnings) {
+      console.warn(`[evolve:link] ${warning}`);
+    }
+
     if (spec.setupCommand?.trim()) {
       if (/[\r\n\0]/.test(spec.setupCommand)) {
         throw new InputError('Worktree setup command cannot contain newlines or NUL bytes');
@@ -145,6 +152,7 @@ export class WorktreeManager {
       branch,
       repoRoot,
       created: true,
+      ...(linkWarnings.length ? { warnings: linkWarnings } : {}),
     };
   }
 

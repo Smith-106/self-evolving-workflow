@@ -22,6 +22,7 @@ const options = {
   stream: bool, timeout: string, force: bool, 'delete-branch': bool, branch: string, 'base-ref': string,
   project: string, global: bool, apply: bool,
   scope: string, host: string, skill: strings, yes: bool, upgrade: bool, prune: bool, plugin: bool,
+  'agent-fallback': string, 'all-worktrees': bool, 'if-configured': bool, 'install-hook': bool, quiet: bool,
   all: bool, 'working-tree': bool,
 } as const;
 
@@ -36,9 +37,10 @@ const usage = [
   'evolve run artifact-read <run> <alias> --session <id> [--scope <Wiki scope JSON>]',
   'evolve run decide <decision-id> --verdict proceed|fix|escalate --summary <text> [--confidence <0-100>] [--target-step <step-id>] [--evidence <ref>] --session <id> [--actor <id>]',
   'evolve run task controller|add|update|delete|list --session <id> --run <id>',
-  'evolve update [<package>...] [--plugin] [--scope project|user] [--host codex|claude|agy|all] [--force]',
-  'evolve skill install|upgrade|update|sync [<package>...] [--plugin] [--scope project|user] [--host codex|claude|agy|all] [--path <dir>] [--yes]',
-  'evolve skill status [--plugin] [--scope project|user] [--host codex|claude|agy|all]',
+  'evolve update [<package>...] [--plugin] [--scope project|user] [--host evolve|codex|claude|agy|all] [--force]',
+  'evolve skill install|upgrade|update|sync [<package>...] [--plugin] [--scope project|user] [--host evolve|codex|claude|agy|all] [--path <dir>] [--yes]',
+  'evolve skill status [--plugin] [--scope project|user] [--host evolve|codex|claude|agy|all]',
+  'evolve skill link [apply|status|remove|hook] [--host codex|claude|agy|all] [--mode entries|dir] [--agent-fallback skip|hardlink] [--all-worktrees] [--install-hook]',
   'evolve skill validate|workflows [show <id>] [--working-tree]',
   'evolve history collect|list|search|show [options]',
   'evolve agent exec <prompt> --to codex|agy|claude --mode analysis|write [--worktree <name> | --isolate] [--agent-session <id>] [--stream]',
@@ -54,6 +56,7 @@ async function needsWasmCodeGraph(group: string | undefined, action: string | un
   const isSearch = group === 'search';
   const isSessionOpen = group === 'session' && (action === 'open' || action === 'create');
   if (!isSearch && !isSessionOpen) return false;
+  if (process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH === '1') return false;
   const root = resolve(typeof values.root === 'string' ? values.root : '.');
   if (isSessionOpen && !existsSync(join(root, '.git'))) return false;
   if (isSearch) {
@@ -101,6 +104,11 @@ async function runWorkflowCli(argv: string[]) {
   if (group === 'agent' && values.help) {
     const { agentHelp } = await import('./cli/agent-ops.js');
     process.stdout.write(agentHelp + '\n');
+    return;
+  }
+  if (group === 'skill' && (action === 'link' || action === 'unlink') && (values.help || args[0] === 'help')) {
+    const { linkHelp } = await import('./install/links.js');
+    process.stdout.write(linkHelp + '\n');
     return;
   }
   if (!group || values.help) {

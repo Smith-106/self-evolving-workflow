@@ -1,0 +1,321 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { evolveDir, InputError, RM_RETRY_OPTIONS, writeJsonAtomic } from '../common.js';
+import type { AgentFallbackMode, LinkHost, SkillLinkMode } from './links.js';
+
+export const excludeStartMarker = '# evolve:local-links:start';
+export const excludeEndMarker = '# evolve:local-links:end';
+const prefsFileName = 'evolve-link-prefs.json';
+const worktreeStateFileName = 'evolve-local-links.json';
+
+export interface RepoLinkPrefs {
+  schema_version: 'evolve-link-prefs/1.0';
+  hosts: LinkHost[];
+  mode: SkillLinkMode;
+  host_modes?: Partial<Record<LinkHost, SkillLinkMode>>;
+  agent_fallback: Partial<Record<LinkHost, AgentFallbackMode>>;
+  updated_at: string;
+}
+
+export interface ManagedHardlinkRecord {
+  target: string;
+  sha256: string;
+  host: LinkHost;
+  kind: 'agents';
+  created_at: string;
+}
+
+export interface WorktreeLinkState {
+  schema_version: 'evolve-local-links/1.0';
+  hardlinks: Record<string, ManagedHardlinkRecord>;
+}
+
+export interface ManifestSnapshot {
+  targets?: Record<string, {
+    skills?: Record<string, { sha256?: string }>;
+    agents?: Record<string, { sha256?: string }>;
+  }>;
+}
+
+export interface ResolvedGitPaths {
+  root: string;
+  gitDir: string;
+  gitCommonDir: string;
+  excludePath: string;
+}
+
+export function toPosix(path: string): string {
+  return path.replace(/\\/g, '/');
+}
+
+export function isRegularDirectory(path: string): boolean {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
+}
+
+export function realPathSafe(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    try {
+      return realpathSync(path);
+    } catch {
+      return resolve(path);
+    }
+  }
+}
+
+export function normalizePathForCompare(path: string): string {
+  const resolved = resolve(path);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function normalizeExistingPathForCompare(path: string): string {
+  const target = existsSync(path) ? realPathSafe(path) : resolve(dirname(path)) !== resolve(path) && existsSync(dirname(path))
+    ? join(realPathSafe(dirname(path)), path.split(/[\\/]/).pop() ?? '')
+    : resolve(path);
+  return normalizePathForCompare(target);
+}
+
+export function runGit(cwd: string, args: string[]): string {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (error) {
+    const stderr = error && typeof error === 'object' && 'stderr' in error
+      ? String((error as { stderr?: unknown }).stderr ?? '').trim()
+      : '';
+    const message = stderr || (error instanceof Error ? error.message : String(error));
+    throw new InputError(`Git command failed (${args.join(' ')}): ${message}`);
+  }
+}
+
+export function tryRunGit(cwd: string, args: string[]): string | null {
+  try {
+    return runGit(cwd, args);
+  } catch {
+    return null;
+  }
+}
+
+/** 一次 `git rev-parse` 调用同时解析仓库根目录、gitDir、gitCommonDir 与 `info/exclude` 路径。 */
+export function resolveGitPaths(cwd: string): ResolvedGitPaths {
+  const lines = runGit(cwd, [
+    'rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir', '--git-path', 'info/exclude',
+  ]).split(/\r?\n/);
+  if (lines.length < 4) {
+    throw new InputError(`Unexpected git rev-parse output in ${cwd}`);
+  }
+  const root = resolve(lines[0].trim());
+  const absFromCwd = (raw: string) => (isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw));
+  return {
+    root,
+    gitDir: absFromCwd(lines[1].trim()),
+    gitCommonDir: absFromCwd(lines[2].trim()),
+    excludePath: absFromCwd(lines[3].trim()),
+  };
+}
+
+export function tryResolveGitPaths(cwd: string): ResolvedGitPaths | null {
+  try {
+    return resolveGitPaths(cwd);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveGitDirFast(root: string): string | null {
+  const dotGit = join(root, '.git');
+  const info = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!info) return null;
+  if (info.isDirectory()) return resolve(dotGit);
+  if (info.isFile()) {
+    try {
+      const text = readFileSync(dotGit, 'utf8');
+      const match = /^gitdir:\s*(.+)$/m.exec(text);
+      if (match) {
+        const raw = match[1].trim();
+        return isAbsolute(raw) ? resolve(raw) : resolve(root, raw);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function readJsonSafe<T>(path: string): T | null {
+  if (!existsSync(path)) return null;
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function readRepoPrefs(gitCommonDir: string, validHosts: readonly LinkHost[]): RepoLinkPrefs | null {
+  const prefsPath = join(gitCommonDir, prefsFileName);
+  const parsed = readJsonSafe<Partial<RepoLinkPrefs>>(prefsPath);
+  if (!parsed || parsed.schema_version !== 'evolve-link-prefs/1.0' || !Array.isArray(parsed.hosts)) return null;
+  const hosts = parsed.hosts.filter((item): item is LinkHost => validHosts.includes(item as LinkHost));
+  const mode: SkillLinkMode = parsed.mode === 'dir' ? 'dir' : 'entries';
+  const hostModes: Partial<Record<LinkHost, SkillLinkMode>> = {};
+  if (parsed.host_modes && typeof parsed.host_modes === 'object') {
+    for (const host of validHosts) {
+      const value = parsed.host_modes[host];
+      if (value === 'entries' || value === 'dir') hostModes[host] = value;
+    }
+  }
+  const fallback: Partial<Record<LinkHost, AgentFallbackMode>> = {};
+  if (parsed.agent_fallback && typeof parsed.agent_fallback === 'object') {
+    for (const host of validHosts) {
+      const value = parsed.agent_fallback[host];
+      if (value === 'skip' || value === 'hardlink') fallback[host] = value;
+    }
+  }
+  return {
+    schema_version: 'evolve-link-prefs/1.0',
+    hosts: [...new Set(hosts)],
+    mode,
+    ...(Object.keys(hostModes).length ? { host_modes: hostModes } : {}),
+    agent_fallback: fallback,
+    updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : new Date().toISOString(),
+  };
+}
+
+export function writeRepoPrefs(gitCommonDir: string, prefs: RepoLinkPrefs): void {
+  const prefsPath = join(gitCommonDir, prefsFileName);
+  if (!prefs.hosts.length) {
+    rmSync(prefsPath, { force: true, ...RM_RETRY_OPTIONS });
+    return;
+  }
+  writeJsonAtomic(prefsPath, prefs);
+}
+
+export function readWorktreeState(gitDir: string): WorktreeLinkState {
+  const statePath = join(gitDir, worktreeStateFileName);
+  const parsed = readJsonSafe<Partial<WorktreeLinkState>>(statePath);
+  if (parsed?.schema_version === 'evolve-local-links/1.0' && parsed.hardlinks && typeof parsed.hardlinks === 'object') {
+    return { schema_version: 'evolve-local-links/1.0', hardlinks: { ...parsed.hardlinks } };
+  }
+  return { schema_version: 'evolve-local-links/1.0', hardlinks: {} };
+}
+
+export function readWorktreeStateFast(root: string): WorktreeLinkState {
+  const gitDir = resolveGitDirFast(root);
+  if (!gitDir) return { schema_version: 'evolve-local-links/1.0', hardlinks: {} };
+  return readWorktreeState(gitDir);
+}
+
+export function writeWorktreeState(gitDir: string, state: WorktreeLinkState): void {
+  const statePath = join(gitDir, worktreeStateFileName);
+  if (!Object.keys(state.hardlinks).length) {
+    rmSync(statePath, { force: true, ...RM_RETRY_OPTIONS });
+    return;
+  }
+  writeJsonAtomic(statePath, state);
+}
+
+export function readManifestHashes(root: string): ManifestSnapshot | null {
+  return readJsonSafe<ManifestSnapshot>(join(evolveDir(root), 'install-manifest.json'));
+}
+
+export function recordedManifestHash(
+  manifest: ManifestSnapshot | null,
+  containerAbs: string,
+  kind: 'skills' | 'agents',
+  entryName: string,
+): string | undefined {
+  if (!manifest?.targets) return undefined;
+  const targetKey = normalizeExistingPathForCompare(containerAbs);
+  for (const [recordedKey, record] of Object.entries(manifest.targets)) {
+    if (kind === 'skills') {
+      if (normalizeExistingPathForCompare(recordedKey) === targetKey) {
+        return record?.skills?.[entryName]?.sha256;
+      }
+    } else {
+      const expectedAgents = normalizeExistingPathForCompare(join(dirname(recordedKey), 'agents'));
+      if (expectedAgents === targetKey) {
+        const agentId = entryName.replace(/\.md$/i, '');
+        return record?.agents?.[agentId]?.sha256;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function listTrackedFilesUnder(root: string, relDir: string): Set<string> {
+  const raw = tryRunGit(root, ['ls-files', '--', relDir]);
+  if (!raw) return new Set();
+  return new Set(raw.split(/\r?\n/).map(line => toPosix(line.trim())).filter(Boolean));
+}
+
+export function isPathTracked(trackedFiles: ReadonlySet<string>, relPath: string): boolean {
+  const norm = toPosix(relPath);
+  if (trackedFiles.has(norm)) return true;
+  const prefix = `${norm}/`;
+  for (const item of trackedFiles) {
+    if (item.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+export function listActiveWorktreeRoots(root: string): string[] {
+  const raw = tryRunGit(root, ['worktree', 'list', '--porcelain']);
+  if (!raw) return [resolve(root)];
+  const roots: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith('worktree ')) {
+      const wt = resolve(line.slice('worktree '.length).trim());
+      if (existsSync(wt)) roots.push(wt);
+    }
+  }
+  return roots.length ? roots : [resolve(root)];
+}
+
+export function readManagedExcludes(excludePath: string): string[] {
+  if (!existsSync(excludePath)) return [];
+  const text = readFileSync(excludePath, 'utf8');
+  const start = text.indexOf(excludeStartMarker);
+  if (start < 0) return [];
+  const end = text.indexOf(excludeEndMarker, start + excludeStartMarker.length);
+  if (end < 0) return [];
+  return text
+    .slice(start + excludeStartMarker.length, end)
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+}
+
+export function writeManagedExcludes(excludePath: string, patterns: string[]): string[] {
+  const sorted = [...new Set(patterns.map(p => p.replace(/\/+$/, '')))].filter(Boolean).sort((a, b) => a.localeCompare(b, 'en'));
+  const current = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : '';
+  const eol = current.includes('\r\n') ? '\r\n' : '\n';
+  const start = current.indexOf(excludeStartMarker);
+  const end = start >= 0 ? current.indexOf(excludeEndMarker, start + excludeStartMarker.length) : -1;
+  const block = sorted.length ? [excludeStartMarker, ...sorted, excludeEndMarker].join(eol) : '';
+
+  let next: string;
+  if (start >= 0 && end >= 0) {
+    const before = current.slice(0, start).replace(/(?:\r?\n)+$/, '');
+    const after = current.slice(end + excludeEndMarker.length).replace(/^(?:\r?\n)+/, '');
+    const parts = [before, block, after].filter(Boolean);
+    next = parts.length ? parts.join(eol + eol) + eol : '';
+  } else if (block) {
+    const trimmed = current.replace(/(?:\r?\n)+$/, '');
+    next = trimmed ? `${trimmed}${eol}${eol}${block}${eol}` : `${block}${eol}`;
+  } else {
+    next = current;
+  }
+
+  if (next !== current) {
+    mkdirSync(dirname(excludePath), { recursive: true });
+    writeFileSync(excludePath, next, 'utf8');
+  }
+  return sorted;
+}

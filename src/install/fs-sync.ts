@@ -34,6 +34,20 @@ export function directorySha256(rootDir: string): string {
   return hash.digest('hex');
 }
 
+/** 检测目录树内是否包含任意符号链接。 */
+export function hasNestedSymlink(rootDir: string): boolean {
+  const walk = (dir: string): boolean => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      const info = lstatSync(full);
+      if (info.isSymbolicLink()) return true;
+      if (info.isDirectory() && walk(full)) return true;
+    }
+    return false;
+  };
+  return walk(rootDir);
+}
+
 /** 递归校验源目录树不含符号链接，避免将未校验软链复制进宿主安装目录。 */
 export function assertTreeHasNoSymlinks(rootDir: string): void {
   const walk = (dir: string) => {

@@ -98,6 +98,41 @@ export async function handleSkillOpsCommand(
     const host = values.host as string | undefined;
     return print(values.plugin ? pluginStatus(root, { scope, host }) : installStatus(root, { scope, host }));
   }
+  if (action === 'link' || action === 'unlink') {
+    const { linkHelp, manageSkillLinks } = await import('../install/links.js');
+    if (values.help || args[0] === 'help') {
+      process.stdout.write(linkHelp + '\n');
+      return;
+    }
+    if (action === 'link' && args[0] === 'hook') {
+      if (args.length > 2) throw new InputError(linkHelp);
+      const { manageSkillLinkHooks } = await import('../install/link-hooks.js');
+      const hookAction = selectOption(args[1] ?? 'install', ['install', 'status', 'remove'] as const, 'link hook action');
+      const res = manageSkillLinkHooks(root, hookAction);
+      if (!values.quiet) print(res);
+      return;
+    }
+    if (args.length > 1) throw new InputError(linkHelp);
+    const rawSub = action === 'unlink' ? 'remove' : (args[0] ?? 'apply');
+    const linkAction = rawSub === 'unlink' ? 'remove' : selectOption(rawSub, ['apply', 'status', 'remove'] as const, 'link action');
+    const linkMode = values.mode === undefined
+      ? undefined
+      : selectOption(values.mode as string, ['entries', 'dir'] as const, 'link mode');
+    const agentFallback = values['agent-fallback'] === undefined
+      ? undefined
+      : selectOption(values['agent-fallback'] as string, ['skip', 'hardlink'] as const, 'agent fallback');
+    const res = manageSkillLinks(root, linkAction, {
+      host: values.host as string | undefined,
+      mode: linkMode,
+      agentFallback,
+      allWorktrees: Boolean(values['all-worktrees']),
+      ifConfigured: Boolean(values['if-configured']),
+      installHook: Boolean(values['install-hook']),
+      quiet: Boolean(values.quiet),
+    });
+    if (!values.quiet) print(res);
+    return;
+  }
   if (action === 'validate') {
     const {
       discoverWorkflowCommands, scanWorkingTreeSkillDrift, validateWorkflowSkill, workflowHead,

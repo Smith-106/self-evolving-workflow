@@ -26,6 +26,7 @@ export interface WorktreeInfo {
   branch: string;
   repoRoot: string;
   created: boolean;
+  warnings?: string[];
 }
 
 export type AgentStreamEvent =

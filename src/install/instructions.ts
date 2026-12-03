@@ -1,16 +1,32 @@
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { InputError, writeTextAtomic } from '../common.js';
+import { hasEvolveAgentFiles } from './agents.js';
 import { validateInstallDirectory } from './fs-sync.js';
+import { isRegularDirectory } from './link-git.js';
+import { hasManagedLinksInHost, isManagedLinkContainer } from './links.js';
 import {
   bundle,
-  hosts,
+  hasEvolveSkillFiles,
   installHosts,
   instructionEndMarker,
   instructionStartMarker,
+  projectEvolveTarget,
+  projectRootTarget,
   scopeAndHost,
   type InstallScope,
+  type InstallTarget,
 } from './targets.js';
+
+/** 仅当目标宿主不存在任何非链接的真实 Evolve Skill 或 Agent 文件且存在受管链接时，才判定为纯链接目标。 */
+export function isManagedTargetLinkedOnly(target: InstallTarget, root: string): boolean {
+  const hasContainer = isManagedLinkContainer(target.skillsDir, root, 'skills')
+    || isManagedLinkContainer(target.agentsDir, root, 'agents');
+  const hasHostLinks = Boolean(target.host && target.host !== 'evolve' && hasManagedLinksInHost(root, target.host));
+  if (!hasContainer && !hasHostLinks) return false;
+  return !hasEvolveSkillFiles(target.skillsDir, root)
+    && !hasEvolveAgentFiles(target.agentsDir, target.host, root);
+}
 
 function renderRulesLines(skillsLabels: string[]): string[] {
   const locations = [...new Set(skillsLabels)].sort().map(label => '`' + label + '`').join(' or ');
@@ -77,14 +93,21 @@ export function activeInstructionLabels(
   const resolved = resolve(instructionsPath);
   const labels = [...explicitLabels];
   if (scope === 'project') {
-    if (resolved === resolve(join(root, 'AGENTS.md')) && existsSync(join(root, 'skills'))) {
-      labels.push('skills/');
+    const targets = [
+      projectEvolveTarget(root),
+      projectRootTarget(root),
+      ...installHosts.map(host => scopeAndHost(root, scope, host)),
+    ];
+    for (const target of targets) {
+      if (
+        resolve(target.instructions) === resolved
+        && !isManagedTargetLinkedOnly(target, root)
+        && hasEvolveSkillFiles(target.skillsDir, root)
+      ) {
+        labels.push(target.skillsLabel);
+      }
     }
     for (const candidate of installHosts) {
-      const cfg = hosts[candidate].project;
-      if (resolved === resolve(join(root, ...cfg.instructions)) && existsSync(join(root, ...cfg.path, 'skills'))) {
-        labels.push(`${cfg.path.join('/')}/skills/`);
-      }
       if (candidate === 'codex' && resolved === resolve(join(root, 'AGENTS.md')) && existsSync(join(root, '.codex', 'plugins', 'self-evolving-workflow', 'skills'))) {
         labels.push('.codex/plugins/self-evolving-workflow/skills/');
       }
@@ -96,7 +119,7 @@ export function activeInstructionLabels(
   }
   for (const candidate of installHosts) {
     const target = scopeAndHost(root, 'user', candidate);
-    if (resolved === resolve(target.instructions) && existsSync(target.skillsDir)) {
+    if (resolved === resolve(target.instructions) && isRegularDirectory(target.skillsDir)) {
       labels.push('skills/');
     }
   }

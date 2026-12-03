@@ -2063,6 +2063,40 @@ test('CodeGraph.refresh() and unifiedSearch defer uninitialized oversized Git re
   assert.equal(mixed.references.length, 1);
   assert.deepEqual(mixed.code, []);
   assert.equal(existsSync(join(root, '.codegraph')), false);
+
+  // EVOLVE_SKIP_CODEGRAPH_REFRESH=1 应在所有路径跳过增量构建/同步，并在已有快照可用时只读复用。
+  const prevSkip = process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH;
+  process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = '1';
+  try {
+    await new CodeGraph(root).refresh();
+    assert.equal(existsSync(join(root, '.codegraph')), false);
+    await assert.rejects(new CodeGraph(root, { autoRefresh: true }).search('largeAlpha'), error => error instanceof CodeIndexDeferredError);
+  } finally {
+    if (prevSkip === undefined) delete process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH;
+    else process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = prevSkip;
+  }
+
+  // 构建索引后开启 EVOLVE_SKIP_CODEGRAPH_REFRESH=1，脏工作区也不得触发同步，查询复用旧快照。
+  await new CodeGraph(root).build();
+  await writeFile(join(root, 'a.ts'), 'export function skippedDelta() { return 3; }\n');
+  process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = '1';
+  try {
+    const codeSkip = new CodeGraph(root, { autoRefresh: true });
+    await codeSkip.refresh();
+    assert.equal((await codeSkip.search('largeAlpha'))[0].node.name, 'largeAlpha');
+    assert.deepEqual(await codeSkip.search('skippedDelta'), []);
+  } finally {
+    if (prevSkip === undefined) delete process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH;
+    else process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH = prevSkip;
+  }
+
+  // 存在 .evolve/skills 隔离布局时，ensureGitLocalExcludes 应放行 .evolve/skills/ 与 .evolve/agents/。
+  await mkdir(join(root, '.evolve', 'skills'), { recursive: true });
+  await new CodeGraph(root).sync();
+  const isolatedExclude = await readFile(join(root, '.git', 'info', 'exclude'), 'utf8');
+  assert.match(isolatedExclude, /\.evolve\/\*/);
+  assert.match(isolatedExclude, /!\.evolve\/skills\//);
+  assert.match(isolatedExclude, /!\.evolve\/agents\//);
 });
 
 test('HTTP search server blocks DNS rebinding/CORS, resolveSkillEntry rejects traversal, and wiki.ingest strips protected frontmatter', async t => {

@@ -62,6 +62,7 @@ export const commandNames = [
 
 export const projectSkillRoots = [
   'skills',
+  '.evolve/skills',
   '.agents/skills',
   '.codex/skills',
   '.claude/skills',
@@ -491,6 +492,8 @@ export function validateWorkflowSkill(
       const diskCandidates = [
         join(root, 'skills', normalized, 'SKILL.md'),
         join(root, 'skills', 'ew-orchestrate', 'steps', normalized, 'SKILL.md'),
+        join(root, '.evolve', 'skills', normalized, 'SKILL.md'),
+        join(root, '.evolve', 'skills', 'ew-orchestrate', 'steps', normalized, 'SKILL.md'),
       ];
       if (diskCandidates.some(path => existsSync(path))) {
         throw new InputError(`${error.message} (uncommitted changes exist on disk; commit before running skill validate)`);

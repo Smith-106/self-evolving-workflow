@@ -248,6 +248,13 @@ function resolveGitDirForExcludes(root: string): string | null {
   return existsSync(gitDir) ? gitDir : null;
 }
 
+function gitLocalExcludePatterns(root: string): string[] {
+  const hasIsolatedLayout = existsSync(join(root, '.evolve', 'skills')) || existsSync(join(root, '.evolve', 'agents'));
+  return hasIsolatedLayout
+    ? ['.evolve/*', '!.evolve/skills/', '!.evolve/agents/', '.agent-memory/', '.workflow/']
+    : [...EVOLVE_INTERNAL_CODE_PREFIXES];
+}
+
 function ensureGitLocalExcludes(root: string): void {
   try {
     const gitDir = resolveGitDirForExcludes(root);
@@ -256,7 +263,7 @@ function ensureGitLocalExcludes(root: string): void {
     mkdirSync(infoDir, { recursive: true });
     const excludePath = join(infoDir, 'exclude');
     const existing = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : '';
-    const block = [GIT_EXCLUDE_START, ...EVOLVE_INTERNAL_CODE_PREFIXES, GIT_EXCLUDE_END].join('\n');
+    const block = [GIT_EXCLUDE_START, ...gitLocalExcludePatterns(root), GIT_EXCLUDE_END].join('\n');
     const startIdx = existing.indexOf(GIT_EXCLUDE_START);
     const endIdx = startIdx >= 0 ? existing.indexOf(GIT_EXCLUDE_END, startIdx + GIT_EXCLUDE_START.length) : -1;
     let next: string;
@@ -721,6 +728,26 @@ export class CodeGraph {
   ): Promise<T> {
     const snapshotAction = mode === 'refresh' ? 'keeping' : 'querying';
     const incompleteMarker = this.hasIncompleteMarker();
+    if (process.env.EVOLVE_SKIP_CODEGRAPH_REFRESH === '1') {
+      if (mode === 'refresh') return undefined as T;
+      if (sdk().isInitialized(this.root) && !incompleteMarker) {
+        let graph: Graph | null = null;
+        let usable = false;
+        try {
+          graph = this.openReadOnlyGraph();
+          usable = !this.isIncompleteBuild(graph);
+          if (usable) {
+            return await run(graph);
+          }
+        } catch (error) {
+          if (toCodeIndexLockedError(error, this.codeGraphDir())) throw error;
+          if (usable) throw error;
+        } finally {
+          graph?.close();
+        }
+      }
+      throw new CodeIndexDeferredError('CodeGraph auto-refresh disabled via EVOLVE_SKIP_CODEGRAPH_REFRESH');
+    }
     if (sdk().isInitialized(this.root) && !incompleteMarker) {
       const cleanSkip = this.canSkipCleanSync();
       let deferReason = cleanSkip ? null : this.autoRefreshDeferralReason();
