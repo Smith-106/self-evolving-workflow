@@ -4,8 +4,10 @@ import { RM_RETRY_OPTIONS, stripBom, writeJsonAtomic } from '../common.js';
 import {
   isPathTracked,
   listTrackedFilesUnder,
+  listTrackedFilesUnderStrict,
   readWorktreeStateFast,
   toPosix,
+  tryRunGit,
   type WorktreeLinkState,
 } from './link-git.js';
 import type { LinkHost, SkillLinkEntry } from './links.js';
@@ -19,6 +21,7 @@ export interface ManifestMutationContext {
   root: string;
   worktreeState: WorktreeLinkState;
   nextExcludes: Set<string>;
+  getOtherWorktrees: () => readonly string[];
   entries: SkillLinkEntry[];
   warnings: string[];
   appliedHosts: Set<LinkHost>;
@@ -67,6 +70,55 @@ function hasMatchingEntry(entries: readonly unknown[], targetPath: string): bool
   return entries.some(item => entryMatchesTargetPath(item, targetPath));
 }
 
+function otherWorktreeHasUntrackedCustomManifest(
+  otherWorktrees: readonly string[],
+  manifestRel: string,
+): boolean {
+  for (const wtRoot of otherWorktrees) {
+    const manifestAbs = join(wtRoot, manifestRel);
+    const info = lstatSync(manifestAbs, { throwIfNoEntry: false });
+    if (!info) continue;
+    const wtState = readWorktreeStateFast(wtRoot);
+    if (wtState.manifests[manifestRel]?.created_file) continue;
+    const trackedRaw = tryRunGit(wtRoot, ['ls-files', '--', manifestRel]);
+    if (trackedRaw !== null) {
+      const trackedSet = new Set(trackedRaw.split(/\r?\n/).map(line => toPosix(line.trim())).filter(Boolean));
+      if (isPathTracked(trackedSet, manifestRel)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function syncManagedManifestExclude(
+  ctx: ManifestMutationContext,
+  manifestRel: string,
+  manifestExclude: string,
+  isOwnedCreatedFile: boolean,
+): void {
+  if (isOwnedCreatedFile) {
+    if (otherWorktreeHasUntrackedCustomManifest(ctx.getOtherWorktrees(), manifestRel)) {
+      if (ctx.nextExcludes.delete(manifestExclude)) {
+        ctx.markExcludesDirty();
+      }
+      ctx.warnings.push(
+        `Omitted ${manifestExclude} from shared .git/info/exclude because another worktree has an untracked custom ${manifestRel}.`,
+      );
+      return;
+    }
+    ctx.nextExcludes.add(manifestExclude);
+    ctx.markExcludesDirty();
+    return;
+  }
+
+  if (ctx.nextExcludes.delete(manifestExclude)) {
+    ctx.markExcludesDirty();
+    ctx.warnings.push(
+      `Removed ${manifestExclude} from shared .git/info/exclude to avoid hiding this worktree's untracked custom ${manifestRel}.`,
+    );
+  }
+}
+
 /**
  * 为支持声明式 `skills.json` 的宿主（如 Antigravity / AGY）维护 `.agents/skills.json`，
  * 使宿主直接扫描 `.evolve/skills` 下的真实目录，避免 Windows/Go 遍历子目录 Junction/Symlink 时被跳过。
@@ -76,13 +128,21 @@ export function applyHostSkillsManifest(
   host: LinkHost,
   manifestRel: string,
   sourceRel: string,
+  deleteExcludeIfUnused: (pattern: string) => void,
 ): void {
   const targetPath = normalizeManifestPath(sourceRel);
   const manifestAbs = join(ctx.root, manifestRel);
   const manifestExclude = `/${toPosix(manifestRel)}`;
-  const tracked = isPathTracked(listTrackedFilesUnder(ctx.root, manifestRel), manifestRel);
+  const tracked = isPathTracked(listTrackedFilesUnderStrict(ctx.root, manifestRel), manifestRel);
 
   if (tracked) {
+    if (ctx.worktreeState.manifests[manifestRel]) {
+      delete ctx.worktreeState.manifests[manifestRel];
+      ctx.markStateDirty();
+    }
+    deleteExcludeIfUnused(manifestExclude);
+    ctx.markExcludesDirty();
+
     const info = lstatSync(manifestAbs, { throwIfNoEntry: false });
     if (info && !info.isSymbolicLink() && info.isFile()) {
       const parsed = parseSkillsManifest(manifestAbs);
@@ -141,8 +201,7 @@ export function applyHostSkillsManifest(
       created_at: new Date().toISOString(),
     };
     ctx.markStateDirty();
-    ctx.nextExcludes.add(manifestExclude);
-    ctx.markExcludesDirty();
+    syncManagedManifestExclude(ctx, manifestRel, manifestExclude, true);
     ctx.appliedHosts.add(host);
     ctx.entries.push({
       host,
@@ -172,7 +231,8 @@ export function applyHostSkillsManifest(
 
   let entries = Array.isArray(parsed.doc.entries) ? [...parsed.doc.entries] : [];
   let migratedOld = false;
-  if (existingRecord && normalizeManifestPath(existingRecord.path) !== targetPath) {
+  const recordTargetChanged = Boolean(existingRecord && normalizeManifestPath(existingRecord.path) !== targetPath);
+  if (recordTargetChanged && existingRecord) {
     const oldTarget = normalizeManifestPath(existingRecord.path);
     const filtered = entries.filter(item => !isPlainManagedEntry(item, oldTarget));
     if (filtered.length !== entries.length) {
@@ -184,9 +244,6 @@ export function applyHostSkillsManifest(
   const alreadyHasTarget = hasMatchingEntry(entries, targetPath);
   if (!alreadyHasTarget) {
     entries.push({ path: targetPath });
-  }
-
-  if (!alreadyHasTarget || migratedOld) {
     writeJsonAtomic(manifestAbs, { ...parsed.doc, entries });
     const createdFile = existingRecord?.created_file ?? false;
     ctx.worktreeState.manifests[manifestRel] = {
@@ -196,10 +253,7 @@ export function applyHostSkillsManifest(
       created_at: existingRecord?.created_at ?? new Date().toISOString(),
     };
     ctx.markStateDirty();
-    if (createdFile) {
-      ctx.nextExcludes.add(manifestExclude);
-      ctx.markExcludesDirty();
-    }
+    syncManagedManifestExclude(ctx, manifestRel, manifestExclude, createdFile);
     ctx.appliedHosts.add(host);
     ctx.entries.push({
       host,
@@ -212,10 +266,19 @@ export function applyHostSkillsManifest(
     return;
   }
 
-  if (existingRecord?.created_file) {
-    ctx.nextExcludes.add(manifestExclude);
+  if (recordTargetChanged) {
+    if (migratedOld) {
+      writeJsonAtomic(manifestAbs, { ...parsed.doc, entries });
+    }
+    delete ctx.worktreeState.manifests[manifestRel];
+    ctx.markStateDirty();
+    deleteExcludeIfUnused(manifestExclude);
     ctx.markExcludesDirty();
+    syncManagedManifestExclude(ctx, manifestRel, manifestExclude, false);
+  } else {
+    syncManagedManifestExclude(ctx, manifestRel, manifestExclude, Boolean(existingRecord?.created_file));
   }
+
   ctx.appliedHosts.add(host);
   ctx.entries.push({
     host,
@@ -307,13 +370,15 @@ export function removeHostSkillsManifest(
   const manifestAbs = join(ctx.root, manifestRel);
   const manifestExclude = `/${toPosix(manifestRel)}`;
   const recorded = ctx.worktreeState.manifests[manifestRel];
-  const tracked = isPathTracked(listTrackedFilesUnder(ctx.root, manifestRel), manifestRel);
+  const tracked = isPathTracked(listTrackedFilesUnderStrict(ctx.root, manifestRel), manifestRel);
 
   if (tracked) {
     if (recorded) {
       delete ctx.worktreeState.manifests[manifestRel];
       ctx.markStateDirty();
     }
+    deleteExcludeIfUnused(manifestExclude);
+    ctx.markExcludesDirty();
     return;
   }
 
@@ -363,11 +428,10 @@ export function removeHostSkillsManifest(
   const removedAny = remaining.length !== entries.length;
   const extraTopLevelKeys = Object.keys(parsed.doc).filter(key => key !== 'entries');
 
-  delete ctx.worktreeState.manifests[manifestRel];
-  ctx.markStateDirty();
-
   if (recorded.created_file && remaining.length === 0 && extraTopLevelKeys.length === 0) {
     rmSync(manifestAbs, { force: true, ...RM_RETRY_OPTIONS });
+    delete ctx.worktreeState.manifests[manifestRel];
+    ctx.markStateDirty();
     deleteExcludeIfUnused(manifestExclude);
     ctx.markExcludesDirty();
     ctx.removedHosts.add(host);
@@ -386,6 +450,10 @@ export function removeHostSkillsManifest(
 
   if (removedAny) {
     writeJsonAtomic(manifestAbs, { ...parsed.doc, entries: remaining });
+  }
+  delete ctx.worktreeState.manifests[manifestRel];
+  ctx.markStateDirty();
+  if (removedAny) {
     ctx.removedHosts.add(host);
     if (emitRemoved) {
       ctx.entries.push({

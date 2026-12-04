@@ -269,6 +269,12 @@ export function listTrackedFilesUnder(root: string, relDir: string): Set<string>
   return new Set(raw.split(/\r?\n/).map(line => toPosix(line.trim())).filter(Boolean));
 }
 
+export function listTrackedFilesUnderStrict(root: string, relDir: string): Set<string> {
+  const raw = runGit(root, ['ls-files', '--', relDir]);
+  if (!raw) return new Set();
+  return new Set(raw.split(/\r?\n/).map(line => toPosix(line.trim())).filter(Boolean));
+}
+
 export function isPathTracked(trackedFiles: ReadonlySet<string>, relPath: string): boolean {
   const norm = toPosix(relPath);
   if (trackedFiles.has(norm)) return true;

@@ -1097,9 +1097,18 @@ function manageSkillLinksSingleWorktree(
           continue;
         }
         const containerInfo = lstatSync(pair.containerAbs, { throwIfNoEntry: false });
+        const isManagedLegacyContainer = Boolean(
+          containerInfo?.isSymbolicLink() && isManagedContainerTarget(pair.containerAbs, root, pair.kind, sources),
+        );
         if (handleContainerNonDir(ctx, pair, action, containerInfo)) {
-          if (skillsManifest && action === 'remove') {
-            removeHostSkillsManifest(ctx, host, skillsManifest, dropExclude, false);
+          if (skillsManifest) {
+            if (action === 'remove') {
+              removeHostSkillsManifest(ctx, host, skillsManifest, dropExclude, !isManagedLegacyContainer);
+            } else if (action === 'apply' && pair.sourceRel) {
+              applyHostSkillsManifest(ctx, host, skillsManifest, pair.sourceRel, dropExclude);
+            } else if (action === 'status' && !isManagedLegacyContainer) {
+              statusHostSkillsManifest(ctx, host, skillsManifest, pair.targetDirRel);
+            }
           }
           continue;
         }
@@ -1141,15 +1150,15 @@ function manageSkillLinksSingleWorktree(
           if (entryState.abortOnEperm) break;
         }
         if (entryState.anyActive) ctx.appliedHosts.add(host);
-        if (skillsManifest) applyHostSkillsManifest(ctx, host, skillsManifest, pair.sourceRel);
+        if (skillsManifest) applyHostSkillsManifest(ctx, host, skillsManifest, pair.sourceRel, dropExclude);
       }
     }
   } finally {
-    if (action !== 'status' && excludesDirty) {
-      writeManagedExcludes(excludePath, [...nextExcludes]);
-    }
     if (action !== 'status' && stateDirty) {
       writeWorktreeState(gitDir, worktreeState);
+    }
+    if (action !== 'status' && excludesDirty) {
+      writeManagedExcludes(excludePath, [...nextExcludes]);
     }
   }
 
