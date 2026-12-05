@@ -18,11 +18,13 @@
   "skills": [
     "./skills/ew-impeccable",
     "./skills/ew-knowledge",
+    "./skills/ew-knowledge-curate",
     "./skills/ew-odyssey",
     "./skills/ew-orchestrate",
     "./skills/ew-prototype",
     "./skills/ew-skill-design",
     "./skills/ew-swarm",
     "./skills/workflow-evolve"
-  ]
+  ],
+  "mcpServers": "./.mcp.json"
 }

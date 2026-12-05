@@ -16,6 +16,7 @@
     "skills"
   ],
   "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Self-Evolving Workflow",
     "shortDescription": "Self-evolving agent workflow",
