@@ -314,6 +314,15 @@ export class PanelTriageService {
     });
   }
 
+  getCodeOverview(
+    options?: { hubLimit?: number; fileLimit?: number; edgeLimit?: number },
+    workspace?: string,
+  ) {
+    const root = this.manager.resolveWorkspace(workspace);
+    const graph = new CodeGraph(root);
+    return graph.getOverview(options);
+  }
+
   async searchCode(query: string, limit = 30, paths?: string[], workspace?: string): Promise<PanelCodeSymbolResult[]> {
     const root = this.manager.resolveWorkspace(workspace);
     if (!CodeGraph.hasReadyIndex(root)) {

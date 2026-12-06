@@ -1,10 +1,16 @@
+import { spawn } from 'node:child_process';
 import { strict as assert } from 'node:assert';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { RM_RETRY_OPTIONS } from '../dist/common.js';
-import { createPanelServer } from '../dist/http.js';
+import {
+  createPanelServer,
+  PANEL_API_CAPABILITIES,
+  PANEL_API_VERSION,
+  PANEL_TOKEN_ENV,
+} from '../dist/http.js';
 import { WorkflowStore } from '../dist/workflow-runtime.js';
 import { fixture } from './evolve-workflow-support.mjs';
 
@@ -227,4 +233,98 @@ test('createPanelServer supports full KB CRUD, governed Wiki diff/CAS apply, wor
     }),
   });
   assert.equal(decided.status, 200, decided.raw);
+
+  // 5. Read-only CodeGraph overview endpoint
+  const codeOverview = await apiJson(url, token, '/api/v1/code/overview');
+  assert.equal(codeOverview.status, 200);
+  assert.equal(codeOverview.body.indexed, false);
+  assert.deepEqual(codeOverview.body.stats, { files: 0, symbols: 0, edges: 0 });
+  assert.deepEqual(codeOverview.body.hubs, []);
+  assert.deepEqual(codeOverview.body.fileEdges, []);
+});
+
+test('createPanelServer supports caller-provided token and exposes versioned health contract', async t => {
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+
+  assert.throws(
+    () => createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot, token: 'too-short' }),
+    /32-256/,
+  );
+  assert.throws(
+    () => createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot, token: `${'a'.repeat(32)} with space` }),
+    /32-256/,
+  );
+
+  const customToken = 'evolve_external_host_token_0123456789abcdef';
+  const handle = createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot, token: customToken });
+  const started = await handle.start();
+  t.after(() => handle.close());
+
+  assert.equal(started.token, customToken);
+
+  const unauthHealth = await fetch(`${started.url}/api/v1/health`);
+  assert.equal(unauthHealth.status, 401);
+
+  const health = await apiJson(started.url, customToken, '/api/v1/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.ok, true);
+  assert.equal(health.body.apiVersion, PANEL_API_VERSION);
+  assert.deepEqual(health.body.capabilities, [...PANEL_API_CAPABILITIES]);
+});
+
+test('kb ui CLI accepts EVOLVE_PANEL_TOKEN without leaking token to stdout', async t => {
+  const root = await tempDir(t);
+  const envToken = 'orca_worker_secret_token_0123456789abcdef';
+  const child = spawn(
+    process.execPath,
+    ['dist/workflow-cli.js', 'kb', 'ui', '--root', root, '--port', '0', '--format', 'json'],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env, [PANEL_TOKEN_ENV]: envToken },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    },
+  );
+  t.after(() => {
+    if (!child.killed && child.exitCode === null) {
+      child.kill();
+    }
+  });
+
+  const stdoutText = await new Promise((resolveOut, rejectOut) => {
+    let buf = '';
+    let stderrBuf = '';
+    const timer = setTimeout(() => {
+      rejectOut(new Error(`Timed out waiting for kb ui startup JSON. stdout=${buf} stderr=${stderrBuf}`));
+    }, 15_000);
+    child.stderr.on('data', chunk => {
+      stderrBuf += chunk.toString('utf8');
+    });
+    child.stdout.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      try {
+        JSON.parse(buf.trim());
+        clearTimeout(timer);
+        resolveOut(buf);
+      } catch {
+        // wait for full JSON payload
+      }
+    });
+    child.once('exit', code => {
+      clearTimeout(timer);
+      rejectOut(new Error(`kb ui exited early (${code}). stdout=${buf} stderr=${stderrBuf}`));
+    });
+  });
+
+  assert.equal(stdoutText.includes(envToken), false, 'CLI stdout must never leak EVOLVE_PANEL_TOKEN');
+  const summary = JSON.parse(stdoutText.trim());
+  assert.equal(summary.schema_version, 'evolve-panel-server/1.0');
+  assert.equal(summary.apiVersion, PANEL_API_VERSION);
+  assert.equal(summary.status, 'listening');
+
+  const health = await apiJson(summary.url, envToken, '/api/v1/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.ok, true);
+  assert.equal(health.body.apiVersion, PANEL_API_VERSION);
 });
