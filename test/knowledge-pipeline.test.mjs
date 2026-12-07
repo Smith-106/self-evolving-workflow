@@ -387,8 +387,9 @@ test('Opt-in --batch-compare packs Wiki relation checks with short cid mapping a
     if (sys.includes('Compare each proposed Wiki candidate')) {
       if (forceMalformedBatch) {
         malformedBatchCalls++;
-        // Missing cid should trigger format retry and then clean fallback to per-item compare.
-        content = JSON.stringify([{ id: 'entries/existing', relation: 'overlap' }]);
+        // Valid cid but missing entry id must still fail strict per-item validation,
+        // triggering format retry and clean fallback to per-item compare.
+        content = JSON.stringify([{ cid: 'c1', relation: 'conflict' }]);
       } else {
         batchCompareCalls++;
         const payload = JSON.parse(String(body.messages?.[1]?.content ?? '{}'));

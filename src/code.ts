@@ -602,7 +602,11 @@ export class CodeGraph {
                   n.start_line AS startLine, n.end_line AS endLine, COUNT(e.source) AS callers
            FROM nodes n
            JOIN edges e ON e.target = n.id
-           WHERE n.kind != 'file' AND n.file_path NOT LIKE '.evolve/%' AND n.file_path NOT LIKE '.agent-memory/%' AND n.file_path NOT LIKE '.workflow/%'
+           JOIN nodes ns ON ns.id = e.source
+           WHERE n.kind != 'file'
+             AND e.kind IN ('calls', 'instantiates')
+             AND ns.file_path NOT LIKE '.evolve/%' AND ns.file_path NOT LIKE '.agent-memory/%' AND ns.file_path NOT LIKE '.workflow/%'
+             AND n.file_path NOT LIKE '.evolve/%' AND n.file_path NOT LIKE '.agent-memory/%' AND n.file_path NOT LIKE '.workflow/%'
            GROUP BY n.id
            ORDER BY callers DESC, n.name ASC
            LIMIT ?`,
@@ -611,9 +615,12 @@ export class CodeGraph {
 
       const fileRows = db
         .prepare(
-          `SELECT path, language, node_count AS symbols FROM files
-           WHERE ${filePathFilter}
-           ORDER BY node_count DESC, path ASC
+          `SELECT f.path, f.language, COUNT(n.id) AS symbols
+           FROM files f
+           LEFT JOIN nodes n ON n.file_path = f.path AND n.kind != 'file'
+           WHERE f.path NOT LIKE '.evolve/%' AND f.path NOT LIKE '.agent-memory/%' AND f.path NOT LIKE '.workflow/%'
+           GROUP BY f.path, f.language
+           ORDER BY symbols DESC, f.path ASC
            LIMIT ?`,
         )
         .all(fileLimit) as CodeGraphOverview['files'];

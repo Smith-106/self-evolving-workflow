@@ -19,7 +19,7 @@ import {
 } from 'self-evolving-workflow';
 import { harvestCompletion } from '../dist/closeout.js';
 import { configureMemory, memoryModelSettings } from '../dist/memory-config.js';
-import { stripThinkingBlocks } from '../dist/upstream/llm.js';
+import { createModelClient, stripThinkingBlocks } from '../dist/upstream/llm.js';
 import { Wiki } from '../dist/wiki.js';
 import { applyWikiChange, proposeWikiChange } from '../dist/wiki-change.js';
 
@@ -526,4 +526,65 @@ test('memoryModelSettings blocks untrusted project baseUrl from exfiltrating env
   settings = memoryModelSettings(root);
   assert.equal(settings.baseUrl, 'https://trusted.example/v1');
   assert.equal(settings.apiKey, 'sk-env-secret');
+});
+
+test('createModelClient fails fast on stalled 503 body and retries once on transient 502', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'evolve-llm-retry-'));
+  await mkdir(join(root, '.evolve'), { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  let mode = '503-stalled';
+  let calls = 0;
+  const timers = [];
+  const server = createServer((req, res) => {
+    calls++;
+    req.resume();
+    if (mode === '503-stalled') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.write('{"partial":');
+      // Stall body longer than client timeout so response.text() aborts.
+      timers.push(setTimeout(() => res.end(), 2000));
+      return;
+    }
+    if (mode === '502-once' && calls === 1) {
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.end('Bad Gateway');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: '[{"ok":true}]' } }] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+    server.close();
+  });
+
+  await writeFile(join(root, '.evolve', 'config.json'), JSON.stringify({
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    model: 'retry-fixture',
+    timeoutMs: 250,
+  }));
+
+  const envKeys = ['AGENT_MEMORY_LLM_BASE_URL', 'AGENT_MEMORY_LLM_MODEL', 'AGENT_MEMORY_LLM_TIMEOUT_MS'];
+  const saved = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  for (const k of envKeys) delete process.env[k];
+  t.after(() => {
+    for (const k of envKeys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  const client = createModelClient(root, { timeoutMs: 250 });
+  await assert.rejects(() => client.chat({ system: 'sys', prompt: 'hi' }), /HTTP 503/);
+  assert.equal(calls, 1, 'stalled 503 body must fail fast without retrying');
+
+  mode = '502-once';
+  calls = 0;
+  const retryClient = createModelClient(root, { timeoutMs: 5000 });
+  const ok = await retryClient.chat({ system: 'sys', prompt: 'hi' });
+  assert.equal(ok, '[{"ok":true}]');
+  assert.equal(calls, 2, 'transient HTTP 502 should retry once and succeed');
 });

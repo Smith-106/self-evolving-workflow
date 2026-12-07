@@ -368,3 +368,50 @@ test('GET /api/v1/triage reads closeouts ledger without project or created_at co
   assert.equal(triage.body.harvests[0].receiptId, 'rcpt-1');
   assert.equal(triage.body.harvests[0].candidates[0].id, 'cand-1');
 });
+
+test('CodeGraph.getOverview excludes contains/imports edges and internal callers from hubs, and counts non-file symbols per file', async t => {
+  const { CodeGraph } = await import('../dist/code.js');
+  const root = await tempDir(t);
+  mkdirSync(join(root, '.codegraph'), { recursive: true });
+  const db = new DatabaseSync(join(root, '.codegraph', 'codegraph.db'));
+  try {
+    db.exec(`
+      CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT, node_count INTEGER);
+      CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT, qualified_name TEXT, kind TEXT, file_path TEXT, start_line INTEGER, end_line INTEGER);
+      CREATE TABLE edges (id TEXT PRIMARY KEY, source TEXT, target TEXT, kind TEXT);
+    `);
+    db.prepare('INSERT INTO files VALUES (?, ?, ?)').run('src/app.astro', 'astro', 2);
+    db.prepare('INSERT INTO files VALUES (?, ?, ?)').run('src/main.ts', 'typescript', 2);
+    db.prepare('INSERT INTO files VALUES (?, ?, ?)').run('.evolve/internal.ts', 'typescript', 2);
+
+    db.prepare('INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?)').run('file:app', 'app.astro', 'src/app.astro', 'file', 'src/app.astro', 1, 10);
+    db.prepare('INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?)').run('comp:app', 'App', 'App', 'component', 'src/app.astro', 1, 10);
+    db.prepare('INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?)').run('file:main', 'main.ts', 'src/main.ts', 'file', 'src/main.ts', 1, 20);
+    db.prepare('INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?)').run('fn:run', 'run', 'run', 'function', 'src/main.ts', 1, 20);
+    db.prepare('INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?)').run('fn:internal', 'internal', 'internal', 'function', '.evolve/internal.ts', 1, 5);
+
+    // contains, imports, and internal-source calls must NOT count toward callers/hubs
+    db.prepare('INSERT INTO edges VALUES (?, ?, ?, ?)').run('e1', 'file:app', 'comp:app', 'contains');
+    db.prepare('INSERT INTO edges VALUES (?, ?, ?, ?)').run('e2', 'fn:run', 'comp:app', 'imports');
+    db.prepare('INSERT INTO edges VALUES (?, ?, ?, ?)').run('e3', 'fn:internal', 'fn:run', 'calls');
+    // genuine non-internal call edge MUST count
+    db.prepare('INSERT INTO edges VALUES (?, ?, ?, ?)').run('e4', 'comp:app', 'fn:run', 'calls');
+  } finally {
+    db.close();
+  }
+
+  const overview = new CodeGraph(root).getOverview();
+  assert.equal(overview.indexed, true);
+  assert.equal(overview.stats.symbols, 2);
+  assert.deepEqual(
+    overview.files.map(f => ({ path: f.path, symbols: f.symbols })),
+    [
+      { path: 'src/app.astro', symbols: 1 },
+      { path: 'src/main.ts', symbols: 1 },
+    ],
+  );
+  assert.deepEqual(
+    overview.hubs.map(h => ({ id: h.id, callers: h.callers })),
+    [{ id: 'fn:run', callers: 1 }],
+  );
+});

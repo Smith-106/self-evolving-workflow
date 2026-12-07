@@ -74,6 +74,15 @@ export function createModelClient(root: string, overrides?: ModelClientOverrides
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if (!response.ok && !TRANSIENT_HTTP_STATUSES.has(response.status)) {
+      let rawBody = '';
+      try {
+        rawBody = await response.text();
+      } catch {
+        throw new Error(`LLM request failed (HTTP ${response.status})`);
+      }
+      return { response, rawBody };
+    }
     const rawBody = await response.text();
     return { response, rawBody };
   };

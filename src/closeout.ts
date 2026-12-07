@@ -207,13 +207,24 @@ function packCompareBatches(
 async function runWithConcurrency<T>(items: readonly T[], limit: number, worker: (item: T, index: number) => Promise<void>): Promise<void> {
   const concurrency = Math.max(1, Math.min(limit, items.length || 1));
   let cursor = 0;
+  let hasError = false;
+  let firstError: unknown;
   await Promise.all(Array.from({ length: concurrency }, async () => {
-    while (true) {
+    while (!hasError) {
       const index = cursor++;
       if (index >= items.length) return;
-      await worker(items[index]!, index);
+      try {
+        await worker(items[index]!, index);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
     }
   }));
+  if (hasError) throw firstError;
 }
 
 async function compareBatchWithFallback(
@@ -255,11 +266,20 @@ async function compareBatchWithFallback(
       raw => {
         const array = extractJsonArray(raw, ['relations', 'items', 'results', 'data']);
         if (!array) throw new InputError('Batch wiki comparison did not return a JSON array');
-        if (array.length > 0 && !array.some(value =>
-          value && typeof value === 'object' && !Array.isArray(value) &&
-          typeof (value as Record<string, unknown>).cid === 'string' &&
-          cidToItem.has((value as Record<string, unknown>).cid as string))) {
-          throw new InputError('Batch wiki comparison items must include a valid supplied cid');
+        for (const value of array) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new InputError('Batch wiki comparison item must be a JSON object');
+          }
+          const { cid, id, relation } = value as Record<string, unknown>;
+          if (typeof cid !== 'string' || !cidToItem.has(cid)) {
+            throw new InputError('Batch wiki comparison item has missing or unknown cid');
+          }
+          if (relation !== 'conflict' && relation !== 'overlap') {
+            throw new InputError(`Batch wiki comparison item for ${cid} has invalid relation`);
+          }
+          if (typeof id !== 'string' || !cidAllowedEntries.get(cid)?.has(id)) {
+            throw new InputError(`Batch wiki comparison item for ${cid} has missing or invalid entry id`);
+          }
         }
         return array;
       },
