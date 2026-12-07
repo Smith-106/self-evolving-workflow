@@ -27,7 +27,10 @@ import {
   drainMemoryHookJobs, enqueueMemoryHook, hasPendingMemoryHookJobs, readMemoryHookJobs, retryMemoryHookJobs, startMemoryHookWorker,
 } from '../memory-hook-jobs.js';
 import { acknowledgeReminders, findUnharvestedSessions, readReminders } from '../memory-reminders.js';
-import { defaultMemoryDbPath, MemoryStore, type ConversationMessage } from '../memory.js';
+import { defaultMemoryDbPath, MemoryStore, type ConversationMessage, type MemoryTier } from '../memory.js';
+import {
+  consolidateMemories, renderConsolidateCompact, type ConsolidationMode,
+} from '../memory-consolidate.js';
 import { drainNativeCloseouts, hasPendingNativeCloseouts, nativeCloseoutStatus, processNativeCloseout } from '../native-closeout.js';
 import {
   evolveSessionReceipt, readEvolveSessions, readNativeCloseoutJobs, workflowDbPath,
@@ -177,6 +180,11 @@ async function handleKbCrud(env: KnowledgeCliEnv): Promise<void> {
     session: typeof values.session === 'string' ? values.session : undefined,
     priority: numberOption(values.priority, 'priority'),
     status: values.status as KnowledgeInput['status'],
+    tier: (values.tier === 'hot' || values.tier === 'warm' || values.tier === 'fuzzy' || values.tier === 'deep')
+      ? values.tier as MemoryTier
+      : undefined,
+    topic: typeof values.topic === 'string' ? values.topic : undefined,
+    tags: Array.isArray(values.tag) ? values.tag as string[] : undefined,
     supersedes: values.supersedes as string[] | undefined,
     supersededBy: typeof values['superseded-by'] === 'string' ? values['superseded-by'] : undefined,
     promotedFrom: values['promoted-from'] as string[] | undefined,
@@ -669,6 +677,48 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     print(report);
     return true;
   }
+  if (action === 'consolidate') {
+    const rawMode = typeof values.mode === 'string' ? values.mode : (values['no-llm'] ? 'extractive' : 'auto');
+    if (rawMode !== 'auto' && rawMode !== 'extractive' && rawMode !== 'llm') {
+      throw new InputError('consolidate --mode must be auto, extractive or llm');
+    }
+    const mode: ConsolidationMode = values['no-llm'] ? 'extractive' : rawMode;
+    const dryRun = Boolean(values['dry-run']);
+    const memory = env.openMemory(writeRoot, dryRun, writeScope === 'project');
+    const settings = memoryModelSettings(root);
+    const hasModel = Boolean(settings.baseUrl && settings.model);
+    const llm = mode === 'extractive' ? undefined : (mode === 'llm' || hasModel ? modelClient() : undefined);
+    const report = await consolidateMemories(memory, {
+      mode,
+      dryRun,
+      minClusterSize: numberOption(values['min-cluster'], 'min-cluster'),
+      maxFuzzyParents: numberOption(values['max-fuzzy-parents'], 'max-fuzzy-parents'),
+      forceFold: Boolean(values['force-fold']),
+      llm,
+      telemetryRoot: writeRoot,
+      scope: writeScope,
+    });
+    if (format === 'compact') { process.stdout.write(renderConsolidateCompact(report)); return true; }
+    print(report);
+    return true;
+  }
+  if (action === 'topics') {
+    const kb = openKnowledge(false);
+    const topics = kb.listTopics(scope);
+    if (format === 'compact') {
+      if (!topics.length) {
+        process.stdout.write('(no topics)\n');
+      } else {
+        const lines = topics.map(item =>
+          `- ${item.topic} (${item.scope}) | total=${item.total} (hot=${item.hot}, warm=${item.warm}, fuzzy=${item.fuzzy}, deep=${item.deep})${item.keywords.length ? ` | keywords: ${item.keywords.join(', ')}` : ''}`,
+        );
+        process.stdout.write(lines.join('\n') + '\n');
+      }
+      return true;
+    }
+    print({ scope, total: topics.length, topics });
+    return true;
+  }
   if (action === 'analytics') {
     const kb = openKnowledge(false);
     const report = computeKnowledgeAnalytics({
@@ -736,13 +786,16 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
       merged_into: [] as ReturnType<typeof getKnowledgeLineage>['merged_into'],
       promotes_to: [] as ReturnType<typeof getKnowledgeLineage>['promotes_to'],
       promoted_from: [] as ReturnType<typeof getKnowledgeLineage>['promoted_from'],
+      consolidates: [] as ReturnType<typeof getKnowledgeLineage>['consolidates'],
+      consolidated_into: [] as ReturnType<typeof getKnowledgeLineage>['consolidated_into'],
+      tier_promotions: [] as ReturnType<typeof getKnowledgeLineage>['tier_promotions'],
       conflicts: [] as ReturnType<typeof getKnowledgeLineage>['conflicts'],
     };
     const seenEdge = new Set<string>();
     const seenConf = new Set<string>();
     for (const tRoot of roots) {
       const part = getKnowledgeLineage(tRoot, targetId);
-      for (const key of ['supersedes', 'superseded_by', 'merges', 'merged_into', 'promotes_to', 'promoted_from'] as const) {
+      for (const key of ['supersedes', 'superseded_by', 'merges', 'merged_into', 'promotes_to', 'promoted_from', 'consolidates', 'consolidated_into', 'tier_promotions'] as const) {
         for (const edge of part[key]) {
           if (!seenEdge.has(`${key}:${edge.id}`)) {
             seenEdge.add(`${key}:${edge.id}`);
