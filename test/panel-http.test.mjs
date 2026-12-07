@@ -3,6 +3,7 @@ import { strict as assert } from 'node:assert';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { RM_RETRY_OPTIONS } from '../dist/common.js';
 import {
@@ -327,4 +328,43 @@ test('kb ui CLI accepts EVOLVE_PANEL_TOKEN without leaking token to stdout', asy
   assert.equal(health.status, 200);
   assert.equal(health.body.ok, true);
   assert.equal(health.body.apiVersion, PANEL_API_VERSION);
+});
+
+test('GET /api/v1/triage reads closeouts ledger without project or created_at columns', async t => {
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+  mkdirSync(join(root, '.evolve'), { recursive: true });
+  const db = new DatabaseSync(join(root, '.evolve', 'closeout.db'));
+  try {
+    db.exec(`CREATE TABLE closeouts (
+      id TEXT PRIMARY KEY,
+      payload_hash TEXT NOT NULL,
+      candidates TEXT NOT NULL,
+      session_id TEXT,
+      receipt_id TEXT
+    )`);
+    db.prepare('INSERT INTO closeouts (id, payload_hash, candidates, session_id, receipt_id) VALUES (?, ?, ?, ?, ?)')
+      .run(
+        'cl-test-1',
+        'hash-1',
+        JSON.stringify([{ id: 'cand-1', title: 'Test candidate', content: 'Verified fix' }]),
+        'ew-sess-1',
+        'rcpt-1',
+      );
+  } finally {
+    db.close();
+  }
+
+  const server = createPanelServer(root, { port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  const triage = await apiJson(url, token, '/api/v1/triage');
+  assert.equal(triage.status, 200);
+  assert.equal(Array.isArray(triage.body.harvests), true);
+  assert.equal(triage.body.harvests.length, 1);
+  assert.equal(triage.body.harvests[0].closeoutId, 'cl-test-1');
+  assert.equal(triage.body.harvests[0].sessionId, 'ew-sess-1');
+  assert.equal(triage.body.harvests[0].receiptId, 'rcpt-1');
+  assert.equal(triage.body.harvests[0].candidates[0].id, 'cand-1');
 });
