@@ -76,6 +76,14 @@ export function buildWikiRelationPrompt(): AgentMemoryPrompt {
   ].join('\n'));
 }
 
+export function buildWikiBatchRelationPrompt(): AgentMemoryPrompt {
+  return createAgentMemoryPrompt('wiki-relation', [
+    'Compare each proposed Wiki candidate against the supplied active entries.',
+    'Use conflict only when instructions or conclusions disagree under overlapping conditions. Use overlap for the same method or partially overlapping guidance. Omit merely related topics.',
+    'Return exactly a JSON array of {"cid":"supplied candidate cid","id":"supplied entry ID","relation":"conflict|overlap"}. Use only supplied cid, id and relation values. Return [] when no candidate has a conflict or overlap.',
+  ].join('\n'));
+}
+
 export function buildWikiMergePrompt(kind: 'wiki-merge' | 'wiki-append', instructions: string): AgentMemoryPrompt {
   return createAgentMemoryPrompt(kind, instructions);
 }

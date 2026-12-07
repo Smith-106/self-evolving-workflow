@@ -212,6 +212,8 @@ export const knowledgeOptions = {
   pick: { type: 'string' },
   'root-b64': { type: 'string' },
   'timeout-ms': { type: 'string' },
+  'batch-compare': { type: 'boolean' },
+  'no-batch-compare': { type: 'boolean' },
   'no-global': { type: 'boolean' },
   background: { type: 'boolean' },
   purpose: { type: 'string' },

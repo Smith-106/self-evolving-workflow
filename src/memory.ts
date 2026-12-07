@@ -172,12 +172,24 @@ export interface MemoryStoreOptions {
   readOnly?: boolean;
 }
 
+export interface ExtractionProgress {
+  phase: 'extract';
+  batch: number;
+  totalBatches: number;
+  messages: number;
+  promptChars: number;
+  status: 'start' | 'done';
+  extracted?: number;
+  durationMs?: number;
+}
+
 interface ExtractionOptions {
   llm: LlmClient;
   session: string;
   mode?: 'chat' | 'code';
   agentMemoryPrompt?: AgentMemoryPrompt;
   systemPrompt?: string;
+  onProgress?: (event: ExtractionProgress) => void;
 }
 
 type Row = Omit<
@@ -1644,14 +1656,35 @@ export async function extractMemoryInputs(messages: ConversationMessage[], optio
   const batches = batchExtractionMessages(messages, maxPromptChars);
   const collected: MemoryInput[] = [];
   const seenIds = new Set<string>();
-  for (const batch of batches) {
+  for (let index = 0; index < batches.length; index++) {
+    const batch = batches[index]!;
     const prompt = useL1Prompt ? formatExtractionPrompt({ newMessages: batch }) : formatEvidencePrompt(batch);
+    const batchNumber = index + 1;
+    const startedAt = Date.now();
+    options.onProgress?.({
+      phase: 'extract',
+      batch: batchNumber,
+      totalBatches: batches.length,
+      messages: batch.length,
+      promptChars: prompt.length,
+      status: 'start',
+    });
     const items = await chatWithFormatRetry(
       options.llm,
       { system: options.systemPrompt ?? agentMemoryPrompt.system, prompt, label: agentMemoryPrompt.label },
       raw => parseExtraction(raw, session, ids),
       formatHint,
     );
+    options.onProgress?.({
+      phase: 'extract',
+      batch: batchNumber,
+      totalBatches: batches.length,
+      messages: batch.length,
+      promptChars: prompt.length,
+      status: 'done',
+      extracted: items.length,
+      durationMs: Date.now() - startedAt,
+    });
     for (const item of items) {
       if (item.id && seenIds.has(item.id)) continue;
       if (item.id) seenIds.add(item.id);
