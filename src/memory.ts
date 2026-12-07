@@ -1706,10 +1706,16 @@ function parseExtraction(raw: string, session: string, messageIds: Set<string>):
       const cited = knownIds(memory.source_message_ids);
       const sourceMessageIds = cited.length ? cited : knownIds(scene.message_ids);
       const id = extractedMemoryId(session, type, content, sourceMessageIds);
+      const topic = typeof memory.topic === 'string' && memory.topic.trim() ? memory.topic.trim() : undefined;
+      const tags = Array.isArray(memory.tags)
+        ? normalizeTags(memory.tags.filter((item): item is string => typeof item === 'string'))
+        : undefined;
       return {
         id, content, type, session, sourceMessageIds,
         scene: typeof scene.scene_name === 'string' ? scene.scene_name : '',
         priority: typeof memory.priority === 'number' ? memory.priority : undefined,
+        ...(topic ? { topic } : {}),
+        ...(tags?.length ? { tags } : {}),
       };
     });
   });

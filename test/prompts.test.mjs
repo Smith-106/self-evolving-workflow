@@ -13,6 +13,7 @@ import {
   AGENT_MEMORY_PROMPT_VERSION,
   MemoryStore,
   buildCloseoutHarvestPrompt,
+  buildFuzzyConsolidatePrompt,
   buildSessionSignalPrompt,
   buildWikiMergePrompt,
   buildWikiRelationPrompt,
@@ -30,6 +31,7 @@ test('Agent Memory operation prompts share one evidence and output contract', ()
   const prompts = [
     buildSessionSignalPrompt(),
     buildCloseoutHarvestPrompt(),
+    buildFuzzyConsolidatePrompt(),
     buildWikiRelationPrompt(),
     buildWikiMergePrompt('wiki-merge', 'Merge the supplied pages.'),
     buildWikiMergePrompt('wiki-append', 'Return only the missing fragment.'),
@@ -41,6 +43,7 @@ test('Agent Memory operation prompts share one evidence and output contract', ()
   assert.equal(new Set(prompts.map(prompt => prompt.label)).size, prompts.length);
   assert.match(buildSessionSignalPrompt().system, /Allowed types are correction, error, retry, aborted, verified_fix and workflow_issue/);
   assert.match(buildCloseoutHarvestPrompt().system, /type":"work_method/);
+  assert.match(buildFuzzyConsolidatePrompt().system, /conflict_ids/);
   assert.match(buildWikiRelationPrompt().system, /conflict\|overlap/);
 });
 
@@ -87,7 +90,7 @@ test('extraction tolerates reasoning tags, prose brackets, wrapper objects, and 
             'reasoning without open tag</think>',
             'Step [1] cites [agy:s1:1] and [unclosed bracket.',
             '```json',
-            JSON.stringify({ memories: [{ type: 'work_method', content: 'Always run dry-run before deploy.', source_message_ids: ['agy:s1:1'] }] }),
+            JSON.stringify({ memories: [{ type: 'work_method', content: 'Always run dry-run before deploy.', topic: 'deploy-preflight', tags: ['deploy', 'dry-run'], source_message_ids: ['agy:s1:1'] }] }),
             '```',
             'Trailing note [done].',
           ].join('\n');
@@ -98,6 +101,8 @@ test('extraction tolerates reasoning tags, prose brackets, wrapper objects, and 
     assert.match(prompts[1], /\[Format correction\]/);
     assert.equal(records.length, 1);
     assert.equal(records[0].content, 'Always run dry-run before deploy.');
+    assert.equal(records[0].topic, 'deploy-preflight');
+    assert.deepEqual(records[0].tags, ['deploy', 'dry-run']);
     assert.deepEqual(records[0].sourceMessageIds, ['agy:s1:1']);
   } finally {
     store.close();
